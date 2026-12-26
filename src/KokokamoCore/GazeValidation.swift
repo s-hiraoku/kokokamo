@@ -544,17 +544,57 @@ public struct GazeValidationReport: Hashable, Codable, Sendable {
 /// 検証点ズレ測定の誤差集計・モデル比較・継続判断評価を行う純粋計算エンジン。
 public enum GazeValidationEvaluator {
     public static let epsilon: Double = 1e-9
+    /// 各ディスプレイで最低限採取が必要な検証点数。
+    public static let minimumSamplesPerDisplay: Int = 1
+
+    /// 全検証点数に対して最低限必要なサンプル数（半分以上、最低 1 点）。
+    public static func minimumRequiredSampleCount(totalValidationPointCount: Int) -> Int {
+        max(1, (max(0, totalValidationPointCount) + 1) / 2)
+    }
+
+    /// 採取結果が検証に必要なサンプル数（全体で半分以上、かつ全画面で各 1 点以上）を満たすか検査し、
+    /// 不足している場合は `(required, actual)` を返す。
+    public static func sampleShortage(
+        collection: CalibrationCollectionResult,
+        displays: [DisplayInfo]
+    ) -> (required: Int, actual: Int)? {
+        let requiredTotal = minimumRequiredSampleCount(
+            totalValidationPointCount: collection.totalTargetCount
+        )
+        let actualTotal = collection.collectedCount
+        guard actualTotal >= requiredTotal else {
+            return (required: requiredTotal, actual: actualTotal)
+        }
+
+        let orderedDisplays = CalibrationPointGenerator.orderedDisplays(from: displays)
+        for display in orderedDisplays {
+            let key = display.uuid.uppercased()
+            let count = collection.outcomes.reduce(into: 0) { acc, outcome in
+                if outcome.sample != nil && outcome.target.displayUUID.uppercased() == key {
+                    acc += 1
+                }
+            }
+            if count < minimumSamplesPerDisplay {
+                return (required: minimumSamplesPerDisplay, actual: count)
+            }
+        }
+
+        return nil
+    }
 
     /// 単一モデルの評価指標を継続判断目安で合否判定する。
     public static func assess(
         metrics: GazeEvaluationMetrics,
         displayCount: Int,
-        criteria: ValidationPassCriteria = ValidationPassCriteria()
+        criteria: ValidationPassCriteria = ValidationPassCriteria(),
+        minimumRequiredSamples: Int = 1,
+        hasSamplesForAllDisplays: Bool = true
     ) -> ValidationCriteriaEvaluation {
         let isMultiDisplay = displayCount >= 2
         var failureReasons: [ValidationFailureReason] = []
 
-        guard metrics.sampleCount > 0 else {
+        let requiredSamples = max(1, minimumRequiredSamples)
+        guard metrics.sampleCount >= requiredSamples, hasSamplesForAllDisplays else {
             return ValidationCriteriaEvaluation(
                 medianPassed: false,
                 p90Passed: false,
@@ -630,10 +670,22 @@ public enum GazeValidationEvaluator {
             return nil
         }
 
+        let expectedValidationPointCount = max(totalValidationPointCount ?? samples.count, samples.count)
+        let requiredSampleCount = minimumRequiredSampleCount(
+            totalValidationPointCount: expectedValidationPointCount
+        )
+        let headOnlyCoveredAllDisplays = hasSamplesForAllDisplays(
+            samples: samples,
+            displays: validDisplays,
+            model: headOnlyModel
+        )
+
         let headOnlyEval = assess(
             metrics: headOnlyMetrics,
             displayCount: validDisplays.count,
-            criteria: criteria
+            criteria: criteria,
+            minimumRequiredSamples: requiredSampleCount,
+            hasSamplesForAllDisplays: headOnlyCoveredAllDisplays
         )
         let headOnlySummary = ModelValidationSummary(
             mode: .headOnly,
@@ -644,10 +696,17 @@ public enum GazeValidationEvaluator {
         let headAndPupilSummary: ModelValidationSummary?
         if let headAndPupilModel,
            let pupilMetrics = headAndPupilModel.evaluate(samples: samples, displays: validDisplays) {
+            let pupilCoveredAllDisplays = hasSamplesForAllDisplays(
+                samples: samples,
+                displays: validDisplays,
+                model: headAndPupilModel
+            )
             let pupilEval = assess(
                 metrics: pupilMetrics,
                 displayCount: validDisplays.count,
-                criteria: criteria
+                criteria: criteria,
+                minimumRequiredSamples: requiredSampleCount,
+                hasSamplesForAllDisplays: pupilCoveredAllDisplays
             )
             headAndPupilSummary = ModelValidationSummary(
                 mode: .headAndPupil,
@@ -677,7 +736,7 @@ public enum GazeValidationEvaluator {
             cameraID: cameraID,
             displayConfiguration: DisplayConfigurationFingerprint(validDisplays),
             displayCount: validDisplays.count,
-            validationPointCount: max(totalValidationPointCount ?? samples.count, samples.count),
+            validationPointCount: expectedValidationPointCount,
             collectedSampleCount: samples.count,
             criteria: criteria,
             headOnly: headOnlySummary,
@@ -687,6 +746,26 @@ public enum GazeValidationEvaluator {
             visionDiagnostics: visionDiagnostics,
             recommendedRecalibration: recommendedRecalibration
         )
+    }
+
+    private static func hasSamplesForAllDisplays(
+        samples: [GazeCalibrationSample],
+        displays: [DisplayInfo],
+        model: GazeEstimationModel
+    ) -> Bool {
+        var countsByDisplay: [String: Int] = [:]
+        for item in samples {
+            guard item.target.x.isFinite, item.target.y.isFinite,
+                  let predicted = model.predict(from: item.sample),
+                  hypot(predicted.x - item.target.x, predicted.y - item.target.y).isFinite,
+                  let targetDisplay = displayContaining(point: item.target, in: displays) else {
+                continue
+            }
+            countsByDisplay[targetDisplay.uuid.uppercased(), default: 0] += 1
+        }
+        return displays.allSatisfy {
+            countsByDisplay[$0.uuid.uppercased(), default: 0] >= minimumSamplesPerDisplay
+        }
     }
 
     private static func selectPreferredMode(

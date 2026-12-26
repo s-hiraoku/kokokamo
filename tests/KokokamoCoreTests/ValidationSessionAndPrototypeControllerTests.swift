@@ -545,4 +545,445 @@ final class ValidationSessionAndPrototypeControllerTests: XCTestCase {
         XCTAssertEqual(controller.activity, .idle)
         XCTAssertEqual(controller.snapshot.statusMessage, "カメラ権限が許可されていません")
     }
+
+    func testValidationFailsWithInsufficientSamplesAndPreservesSavedMetricsWhenAnyDisplayHasNoSamples() throws {
+        let store = JSONCalibrationStore(directoryURL: temporaryDirectory)
+        let displays = [mainDisplay, externalDisplay]
+        let existingPupilMetrics = GazeEvaluationMetrics(
+            sampleCount: 10,
+            meanError: 80,
+            medianError: 75,
+            p90Error: 140,
+            maxError: 180,
+            displayHitRate: 1.0,
+            medianShortSideRatio: 0.08,
+            p90ShortSideRatio: 0.15
+        )
+        let existingHeadOnlyMetrics = GazeEvaluationMetrics(
+            sampleCount: 10,
+            meanError: 110,
+            medianError: 105,
+            p90Error: 210,
+            maxError: 240,
+            displayHitRate: 0.9,
+            medianShortSideRatio: 0.11,
+            p90ShortSideRatio: 0.22
+        )
+        let existingMeasuredAt = Date(timeIntervalSince1970: 1_760_000_100)
+        let baseRecord = try makeSavedRecord(store: store, displays: displays)
+        let initialRecord = baseRecord.updatingValidationMetrics(
+            existingPupilMetrics,
+            headOnlyValidationMetrics: existingHeadOnlyMetrics,
+            measuredAt: existingMeasuredAt
+        )
+        try store.save(initialRecord)
+
+        var now: TimeInterval = 10.0
+        let collectionConfig = CalibrationCollectionConfiguration(
+            saccadeWaitDuration: 0.4,
+            pointTimeout: 4.0,
+            requiredStableSamples: 3
+        )
+        let coordinator = ValidationSessionCoordinator(
+            displayProvider: MockDisplayProvider(displays: displays),
+            store: store,
+            overlayPresenter: MockCalibrationOverlay(),
+            collectionConfiguration: collectionConfig,
+            tickInterval: 0,
+            clock: { now },
+            dateProvider: { Date(timeIntervalSince1970: 1_760_000_999) }
+        )
+
+        var outcome: ValidationSessionOutcome?
+        coordinator.onCompletion = { outcome = $0 }
+        coordinator.start(record: initialRecord)
+
+        // メイン画面の 5 点はすべて採取し（合計 5/10 点 = 半分）、外部画面の 5 点はすべてスキップ（0 点）する。
+        var visited = 0
+        while coordinator.isRunning {
+            guard case .active(let target, _) = coordinator.sessionState else {
+                XCTFail("Expected active state")
+                break
+            }
+            if target.displayUUID == mainDisplay.uuid {
+                now += 0.45
+                for _ in 0..<3 {
+                    let sample = syntheticFaceSample(for: target.point, timestamp: now)
+                    coordinator.ingest(trackingState: .tracking(sample))
+                    now += 0.06
+                }
+            } else {
+                now += 4.1
+                coordinator.tick()
+            }
+            visited += 1
+            if visited > 15 {
+                XCTFail("Validation did not finish")
+                break
+            }
+        }
+
+        XCTAssertEqual(visited, 10)
+        XCTAssertEqual(outcome, .failed(.insufficientSamples(required: 1, actual: 0)))
+
+        // 保存済みの測定値が上書きされていないことを確かめる。
+        let reloaded = try XCTUnwrap(try store.load(for: initialRecord.key).record)
+        XCTAssertEqual(reloaded.metadata.validationMetrics, existingPupilMetrics)
+        XCTAssertEqual(reloaded.metadata.headOnlyValidationMetrics, existingHeadOnlyMetrics)
+        XCTAssertEqual(reloaded.metadata.validationMeasuredAt, existingMeasuredAt)
+    }
+
+    func testValidationFailsWithInsufficientSamplesWhenCollectedPointsAreLessThanHalf() throws {
+        let store = JSONCalibrationStore(directoryURL: temporaryDirectory)
+
+        // ケース 1: 2 画面 10 点のうち各画面 2 点ずつ（合計 4 点 < 5 点）→ サンプル不足で保存値を上書きしない
+        let twoDisplays = [mainDisplay, externalDisplay]
+        let existingMetrics = GazeEvaluationMetrics(
+            sampleCount: 10,
+            meanError: 90,
+            medianError: 85,
+            p90Error: 170,
+            maxError: 200
+        )
+        let existingMeasuredAt = Date(timeIntervalSince1970: 1_760_000_200)
+        let twoDisplayRecord = try makeSavedRecord(store: store, displays: twoDisplays)
+            .updatingValidationMetrics(
+                existingMetrics,
+                headOnlyValidationMetrics: existingMetrics,
+                measuredAt: existingMeasuredAt
+            )
+        try store.save(twoDisplayRecord)
+
+        var now: TimeInterval = 10.0
+        let collectionConfig = CalibrationCollectionConfiguration(
+            saccadeWaitDuration: 0.4,
+            pointTimeout: 4.0,
+            requiredStableSamples: 3
+        )
+        let twoDisplayCoordinator = ValidationSessionCoordinator(
+            displayProvider: MockDisplayProvider(displays: twoDisplays),
+            store: store,
+            overlayPresenter: MockCalibrationOverlay(),
+            collectionConfiguration: collectionConfig,
+            tickInterval: 0,
+            clock: { now },
+            dateProvider: { Date(timeIntervalSince1970: 1_760_000_888) }
+        )
+
+        var twoDisplayOutcome: ValidationSessionOutcome?
+        twoDisplayCoordinator.onCompletion = { twoDisplayOutcome = $0 }
+        twoDisplayCoordinator.start(record: twoDisplayRecord)
+
+        while twoDisplayCoordinator.isRunning {
+            guard case .active(let target, _) = twoDisplayCoordinator.sessionState else {
+                XCTFail("Expected active state")
+                break
+            }
+            if target.pointIndexInDisplay < 2 {
+                now += 0.45
+                for _ in 0..<3 {
+                    let sample = syntheticFaceSample(for: target.point, timestamp: now)
+                    twoDisplayCoordinator.ingest(trackingState: .tracking(sample))
+                    now += 0.06
+                }
+            } else {
+                now += 4.1
+                twoDisplayCoordinator.tick()
+            }
+        }
+
+        XCTAssertEqual(twoDisplayOutcome, .failed(.insufficientSamples(required: 5, actual: 4)))
+        let reloadedTwo = try XCTUnwrap(try store.load(for: twoDisplayRecord.key).record)
+        XCTAssertEqual(reloadedTwo.metadata.validationMetrics, existingMetrics)
+        XCTAssertEqual(reloadedTwo.metadata.headOnlyValidationMetrics, existingMetrics)
+        XCTAssertEqual(reloadedTwo.metadata.validationMeasuredAt, existingMeasuredAt)
+
+        // ケース 2: 1 画面 5 点のうち 2 点（半分 2.5 未満）→ サンプル不足
+        let singleDisplay = [mainDisplay]
+        let singleRecord = try makeSavedRecord(store: store, displays: singleDisplay)
+            .updatingValidationMetrics(
+                existingMetrics,
+                headOnlyValidationMetrics: existingMetrics,
+                measuredAt: existingMeasuredAt
+            )
+        try store.save(singleRecord)
+
+        let singleCoordinator = ValidationSessionCoordinator(
+            displayProvider: MockDisplayProvider(displays: singleDisplay),
+            store: store,
+            overlayPresenter: MockCalibrationOverlay(),
+            collectionConfiguration: collectionConfig,
+            tickInterval: 0,
+            clock: { now },
+            dateProvider: { Date(timeIntervalSince1970: 1_760_000_777) }
+        )
+
+        var singleOutcome: ValidationSessionOutcome?
+        singleCoordinator.onCompletion = { singleOutcome = $0 }
+        singleCoordinator.start(record: singleRecord)
+
+        while singleCoordinator.isRunning {
+            guard case .active(let target, _) = singleCoordinator.sessionState else {
+                XCTFail("Expected active state")
+                break
+            }
+            if target.pointIndexInDisplay < 2 {
+                now += 0.45
+                for _ in 0..<3 {
+                    let sample = syntheticFaceSample(for: target.point, timestamp: now)
+                    singleCoordinator.ingest(trackingState: .tracking(sample))
+                    now += 0.06
+                }
+            } else {
+                now += 4.1
+                singleCoordinator.tick()
+            }
+        }
+
+        XCTAssertEqual(singleOutcome, .failed(.insufficientSamples(required: 3, actual: 2)))
+        let reloadedSingle = try XCTUnwrap(try store.load(for: singleRecord.key).record)
+        XCTAssertEqual(reloadedSingle.metadata.validationMetrics, existingMetrics)
+        XCTAssertEqual(reloadedSingle.metadata.validationMeasuredAt, existingMeasuredAt)
+    }
+
+    func testValidationPersistsResultsWhenEnoughPointsAreCollectedButOneModelPredictsTooFew() throws {
+        let store = JSONCalibrationStore(directoryURL: temporaryDirectory)
+        let displays = [mainDisplay, externalDisplay]
+        let baseRecord = try makeSavedRecord(store: store, displays: displays)
+
+        // 瞳が検出されたサンプルでは推定値が発散し（予測不能）、未検出なら予測できる瞳補正モデル。
+        var means = [Double](repeating: 0, count: 9)
+        means[7] = 4.0
+        var scales = [Double](repeating: 0, count: 9)
+        scales[7] = 1.0
+        var weightsX = [Double](repeating: 0, count: 9)
+        weightsX[7] = 1.0e308
+        let partialPupilParameters = GazeModelParameters(
+            mode: .headAndPupil,
+            usesNonlinearTerms: false,
+            featureMeans: means,
+            featureScales: scales,
+            weightsX: weightsX,
+            biasX: 0,
+            weightsY: [Double](repeating: 0, count: 9),
+            biasY: 0,
+            headRegularization: GazeModelConfiguration.defaultHeadRegularization,
+            pupilRegularization: GazeModelConfiguration.defaultPupilRegularization,
+            nonlinearRegularization: GazeModelConfiguration.defaultNonlinearRegularization
+        )
+        let record = CalibrationRecord(
+            key: baseRecord.key,
+            modelParameters: partialPupilParameters,
+            headOnlyModelParameters: baseRecord.headOnlyModelParameters,
+            metadata: baseRecord.metadata
+        )
+        try store.save(record)
+
+        var now: TimeInterval = 10.0
+        let measuredAt = Date(timeIntervalSince1970: 1_760_000_666)
+        let coordinator = ValidationSessionCoordinator(
+            displayProvider: MockDisplayProvider(displays: displays),
+            store: store,
+            overlayPresenter: MockCalibrationOverlay(),
+            collectionConfiguration: CalibrationCollectionConfiguration(
+                saccadeWaitDuration: 0.4,
+                pointTimeout: 4.0,
+                requiredStableSamples: 3
+            ),
+            tickInterval: 0,
+            clock: { now },
+            dateProvider: { measuredAt }
+        )
+
+        var outcome: ValidationSessionOutcome?
+        coordinator.onCompletion = { outcome = $0 }
+        coordinator.start(record: record)
+
+        // 全 10 点を採取するが、瞳が未検出なのは各画面 2 点（合計 4 点 < 5 点）だけにする。
+        var visited = 0
+        while coordinator.isRunning {
+            guard case .active(let target, _) = coordinator.sessionState else {
+                XCTFail("Expected active state")
+                break
+            }
+            now += 0.45
+            for _ in 0..<3 {
+                var sample = syntheticFaceSample(for: target.point, timestamp: now)
+                if target.pointIndexInDisplay < 2 {
+                    sample = FaceFeatureSample(
+                        timestamp: sample.timestamp,
+                        confidence: sample.confidence,
+                        headPose: sample.headPose,
+                        boundingBox: sample.boundingBox,
+                        leftEye: nil,
+                        rightEye: nil,
+                        quality: sample.quality
+                    )
+                }
+                coordinator.ingest(trackingState: .tracking(sample))
+                now += 0.06
+            }
+            visited += 1
+            if visited > 15 {
+                XCTFail("Validation did not finish")
+                break
+            }
+        }
+
+        guard case .completed(let result) = outcome else {
+            XCTFail("Expected completed validation outcome, got \(String(describing: outcome))")
+            return
+        }
+
+        let headAndPupil = try XCTUnwrap(result.report.headAndPupil)
+        XCTAssertEqual(result.report.collectedSampleCount, 10)
+        XCTAssertEqual(result.report.headOnly.metrics.sampleCount, 10)
+        XCTAssertEqual(headAndPupil.metrics.sampleCount, 4)
+        XCTAssertEqual(headAndPupil.evaluation.failureReasons, [.insufficientValidationSamples])
+        XCTAssertFalse(result.report.headOnly.evaluation.failureReasons.contains(.insufficientValidationSamples))
+
+        let reloaded = try XCTUnwrap(try store.load(for: record.key).record)
+        XCTAssertEqual(reloaded.metadata.headOnlyValidationMetrics, result.report.headOnly.metrics)
+        XCTAssertEqual(reloaded.metadata.validationMetrics, headAndPupil.metrics)
+        XCTAssertEqual(reloaded.metadata.validationMeasuredAt, measuredAt)
+    }
+
+    func testHeadOnlyModeUsesHeadOnlyValidationMetricsForOverlayDrawRedrawAndStatusTitle() async throws {
+        let store = JSONCalibrationStore(directoryURL: temporaryDirectory)
+        let displays = [mainDisplay] // 短辺 900pt -> 既定目安半径 300pt
+        let pupilMetrics = GazeEvaluationMetrics(
+            sampleCount: 5,
+            meanError: 130,
+            medianError: 120,
+            p90Error: 340,
+            maxError: 360
+        )
+        let headOnlyMetrics = GazeEvaluationMetrics(
+            sampleCount: 5,
+            meanError: 280,
+            medianError: 260,
+            p90Error: 460,
+            maxError: 490
+        )
+        let record = try makeSavedRecord(store: store, displays: displays)
+            .updatingValidationMetrics(
+                pupilMetrics,
+                headOnlyValidationMetrics: headOnlyMetrics,
+                measuredAt: Date(timeIntervalSince1970: 1_760_000_300)
+            )
+        try store.save(record)
+
+        let displayProvider = MockDisplayProvider(displays: displays)
+        let gazeOverlay = MockGazeOverlay()
+        let session = MockCameraSession()
+        let pipeline = FaceCapturePipeline(
+            cameraDiscovery: MockCameraDiscovery(cameras: [camera]),
+            authorizationChecker: MockCameraAuthorization(),
+            sessionController: session,
+            powerAndLockObserver: MockPowerObserver()
+        )
+        let controller = GazePrototypeController(
+            pipeline: pipeline,
+            displayProvider: displayProvider,
+            store: store,
+            calibrationCoordinator: CalibrationSessionCoordinator(
+                displayProvider: displayProvider,
+                store: store,
+                overlayPresenter: MockCalibrationOverlay(),
+                tickInterval: 0,
+                clock: { 0 }
+            ),
+            validationCoordinator: ValidationSessionCoordinator(
+                displayProvider: displayProvider,
+                store: store,
+                overlayPresenter: MockCalibrationOverlay(),
+                tickInterval: 0,
+                clock: { 0 }
+            ),
+            gazeOverlay: gazeOverlay,
+            autoValidateAfterCalibration: false
+        )
+
+        controller.start()
+
+        // 1. 瞳補正ありモード: validationMetrics (median 120pt / p90 340pt) を使う
+        XCTAssertEqual(
+            controller.snapshot.modelStatusTitle,
+            "キャリブレーション済み（瞳補正あり / 中央値 120pt・p90 340pt）"
+        )
+        let sample1 = syntheticFaceSample(for: QuartzPoint(x: 720, y: 450), timestamp: 1.0)
+        session.emit(samples: [sample1], at: 1.0)
+        await Task.yield()
+        await Task.yield()
+        guard case .tracking(_, let pupilRadius, let pupilMode) = gazeOverlay.renderedStates.last else {
+            XCTFail("Expected tracking state in headAndPupil mode")
+            return
+        }
+        XCTAssertEqual(pupilMode, .headAndPupil)
+        XCTAssertEqual(pupilRadius, 340.0, accuracy: 1e-9)
+
+        // 2. 頭のみモードへ切替: headOnlyValidationMetrics (median 260pt / p90 460pt) を使う
+        controller.setModelMode(.headOnly)
+        XCTAssertEqual(
+            controller.snapshot.modelStatusTitle,
+            "キャリブレーション済み（頭のみ / 中央値 260pt・p90 460pt）"
+        )
+        let sample2 = syntheticFaceSample(for: QuartzPoint(x: 720, y: 450), timestamp: 1.2)
+        session.emit(samples: [sample2], at: 1.2)
+        await Task.yield()
+        await Task.yield()
+        guard case .tracking(_, let headOnlyRadius, let headOnlyMode) = gazeOverlay.renderedStates.last else {
+            XCTFail("Expected tracking state in headOnly mode")
+            return
+        }
+        XCTAssertEqual(headOnlyMode, .headOnly)
+        XCTAssertEqual(headOnlyRadius, 460.0, accuracy: 1e-9)
+
+        // 3. オーバーレイ再描画（refreshOverlayForCurrentTrackingState）でも同じ headOnlyValidationMetrics を使う
+        let renderCountBeforeRedraw = gazeOverlay.renderedStates.count
+        controller.setOverlayEnabled(true)
+        XCTAssertGreaterThan(gazeOverlay.renderedStates.count, renderCountBeforeRedraw)
+        guard case .tracking(_, let redrawnRadius, let redrawnMode) = gazeOverlay.renderedStates.last else {
+            XCTFail("Expected redrawn tracking state in headOnly mode")
+            return
+        }
+        XCTAssertEqual(redrawnMode, .headOnly)
+        XCTAssertEqual(redrawnRadius, 460.0, accuracy: 1e-9)
+
+        // 4. headOnlyValidationMetrics が未測定のレコードでは、頭のみモードは主モデルの値を流用せず既定半径 (300pt)・未測定表示にする
+        let recordWithoutHeadOnlyMetrics = try makeSavedRecord(store: store, displays: displays)
+            .updatingValidationMetrics(
+                pupilMetrics,
+                headOnlyValidationMetrics: nil,
+                measuredAt: Date(timeIntervalSince1970: 1_760_000_400)
+            )
+        try store.save(recordWithoutHeadOnlyMetrics)
+        controller.handleDisplayConfigurationChanged()
+
+        XCTAssertEqual(
+            controller.snapshot.modelStatusTitle,
+            "キャリブレーション済み（頭のみ / 未測定）"
+        )
+        let sample3 = syntheticFaceSample(for: QuartzPoint(x: 720, y: 450), timestamp: 1.4)
+        session.emit(samples: [sample3], at: 1.4)
+        await Task.yield()
+        await Task.yield()
+        guard case .tracking(_, let fallbackRadius, let fallbackMode) = gazeOverlay.renderedStates.last else {
+            XCTFail("Expected tracking state with default radius in headOnly mode")
+            return
+        }
+        XCTAssertEqual(fallbackMode, .headOnly)
+        XCTAssertEqual(fallbackRadius, 300.0, accuracy: 1e-9)
+
+        let renderCountBeforeFallbackRedraw = gazeOverlay.renderedStates.count
+        controller.setOverlayEnabled(true)
+        XCTAssertGreaterThan(gazeOverlay.renderedStates.count, renderCountBeforeFallbackRedraw)
+        guard case .tracking(_, let redrawnFallbackRadius, _) = gazeOverlay.renderedStates.last else {
+            XCTFail("Expected redrawn tracking state with default radius")
+            return
+        }
+        XCTAssertEqual(redrawnFallbackRadius, 300.0, accuracy: 1e-9)
+
+        controller.stop()
+    }
 }

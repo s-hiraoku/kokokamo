@@ -48,9 +48,27 @@ public struct CalibrationMetadata: Hashable, Codable, Sendable {
         self.validationMeasuredAt = validationMeasuredAt
     }
 
-    /// 候補表示範囲の計算材料（`UIElementSearchRequest.validationErrorMargin`）として参照する測定ズレ。
+    /// 指定した推定モードに対応する検証誤差指標を返す。
+    public func validationMetrics(for mode: GazeModelMode) -> GazeEvaluationMetrics? {
+        switch mode {
+        case .headOnly:
+            if let headOnlyValidationMetrics {
+                return headOnlyValidationMetrics
+            }
+            return modelMode == .headOnly ? validationMetrics : nil
+        case .headAndPupil:
+            return modelMode == .headAndPupil ? validationMetrics : nil
+        }
+    }
+
+    /// 指定した推定モードに対応する候補表示範囲の計算材料（`UIElementSearchRequest.validationErrorMargin`）を返す。
+    public func recommendedSearchErrorMargin(for mode: GazeModelMode) -> Double? {
+        validationMetrics(for: mode)?.recommendedSearchErrorMargin
+    }
+
+    /// 候補表示範囲の計算材料（`UIElementSearchRequest.validationErrorMargin`）として参照する測定ズレ（主モデル基準）。
     public var recommendedSearchErrorMargin: Double? {
-        validationMetrics?.recommendedSearchErrorMargin
+        recommendedSearchErrorMargin(for: modelMode)
     }
 
     /// 測定された検証誤差でメタデータを更新したコピーを返す。

@@ -264,12 +264,17 @@ public final class ValidationSessionCoordinator {
             return
         }
 
-        let samples = collectionResult.collectedSamples
-        guard !samples.isEmpty else {
-            notifyCompletion(.failed(.insufficientSamples(required: 1, actual: 0)))
+        if let shortage = GazeValidationEvaluator.sampleShortage(
+            collection: collectionResult,
+            displays: displays
+        ) {
+            notifyCompletion(
+                .failed(.insufficientSamples(required: shortage.required, actual: shortage.actual))
+            )
             return
         }
 
+        let samples = collectionResult.collectedSamples
         let measuredAt = dateProvider()
         guard let report = GazeValidationEvaluator.evaluate(
             samples: samples,
@@ -286,6 +291,8 @@ public final class ValidationSessionCoordinator {
             return
         }
 
+        // 保存の可否は上の採取点数（`sampleShortage`）だけで決める。モデルごとの予測可能件数の不足は
+        // レポート内の当該モデルの不合格判定に留め、検証結果全体の保存は拒否しない。
         let primaryMetrics = report.summary(for: record.metadata.modelMode)?.metrics
             ?? report.preferredSummary.metrics
         let updatedRecord = record.updatingValidationMetrics(

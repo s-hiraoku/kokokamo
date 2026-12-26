@@ -307,4 +307,56 @@ final class CalibrationStoreTests: XCTestCase {
             }
         }
     }
+
+    func testMetadataSelectsValidationMetricsAndSearchErrorMarginPerModelMode() {
+        let pupilMetrics = GazeEvaluationMetrics(
+            sampleCount: 10,
+            meanError: 100,
+            medianError: 110,
+            p90Error: 340,
+            maxError: 380
+        )
+        let headOnlyMetrics = GazeEvaluationMetrics(
+            sampleCount: 10,
+            meanError: 210,
+            medianError: 220,
+            p90Error: 460,
+            maxError: 500
+        )
+
+        // 主モデルが瞳補正あり + 両方の測定値あり
+        let bothMetadata = CalibrationMetadata(
+            modelMode: .headAndPupil,
+            calibrationPointCount: 18,
+            validationMetrics: pupilMetrics,
+            headOnlyValidationMetrics: headOnlyMetrics
+        )
+        XCTAssertEqual(bothMetadata.validationMetrics(for: .headAndPupil), pupilMetrics)
+        XCTAssertEqual(bothMetadata.validationMetrics(for: .headOnly), headOnlyMetrics)
+        XCTAssertEqual(bothMetadata.recommendedSearchErrorMargin(for: .headAndPupil), 340)
+        XCTAssertEqual(bothMetadata.recommendedSearchErrorMargin(for: .headOnly), 460)
+
+        // 主モデルが瞳補正あり + 頭のみ測定値なし → 頭のみモードでは nil（瞳補正ありを流用しない）
+        let pupilOnlyMetricsMetadata = CalibrationMetadata(
+            modelMode: .headAndPupil,
+            calibrationPointCount: 18,
+            validationMetrics: pupilMetrics,
+            headOnlyValidationMetrics: nil
+        )
+        XCTAssertEqual(pupilOnlyMetricsMetadata.validationMetrics(for: .headAndPupil), pupilMetrics)
+        XCTAssertNil(pupilOnlyMetricsMetadata.validationMetrics(for: .headOnly))
+        XCTAssertNil(pupilOnlyMetricsMetadata.recommendedSearchErrorMargin(for: .headOnly))
+
+        // 主モデルが頭のみ + validationMetrics のみ記録 → 頭のみモードでは validationMetrics、瞳補正ありは nil
+        let headPrimaryMetadata = CalibrationMetadata(
+            modelMode: .headOnly,
+            calibrationPointCount: 9,
+            validationMetrics: headOnlyMetrics,
+            headOnlyValidationMetrics: nil
+        )
+        XCTAssertEqual(headPrimaryMetadata.validationMetrics(for: .headOnly), headOnlyMetrics)
+        XCTAssertEqual(headPrimaryMetadata.recommendedSearchErrorMargin(for: .headOnly), 460)
+        XCTAssertNil(headPrimaryMetadata.validationMetrics(for: .headAndPupil))
+        XCTAssertNil(headPrimaryMetadata.recommendedSearchErrorMargin(for: .headAndPupil))
+    }
 }

@@ -262,6 +262,108 @@ final class GazeValidationTests: XCTestCase {
         XCTAssertEqual(emptyEval.failureReasons, [.insufficientValidationSamples])
     }
 
+    func testEvaluatorRejectsInsufficientSamplesOrMissingDisplayCoverage() throws {
+        let headOnly = try makeExactLinearModel(mode: .headOnly)
+        let headAndPupil = try makeExactLinearModel(mode: .headAndPupil)
+        let displays = [mainDisplay, externalDisplay]
+        let allTargets = ValidationPointGenerator.generate(for: displays)
+
+        // 1. 全 10 点中メイン画面の 5 点だけ採取（外部画面が 0 点）→ 誤差 0 でも不合格（サンプル不足）
+        let mainOnlySamples = allTargets
+            .filter { $0.displayUUID == mainDisplay.uuid }
+            .map { target in
+                GazeCalibrationSample(
+                    sample: makeFaceSample(yaw: target.point.x / 1000.0, pitch: target.point.y / 1000.0),
+                    target: target.point
+                )
+            }
+        let missingDisplayReport = try XCTUnwrap(
+            GazeValidationEvaluator.evaluate(
+                samples: mainOnlySamples,
+                totalValidationPointCount: allTargets.count,
+                displays: displays,
+                cameraID: cameraID,
+                headOnlyModel: headOnly,
+                headAndPupilModel: headAndPupil,
+                visionDiagnostics: VisionHeadPoseDiagnosticsCollector.summarize(samples: mainOnlySamples.map(\.sample))
+            )
+        )
+        XCTAssertFalse(missingDisplayReport.headOnly.evaluation.overallPassed)
+        XCTAssertEqual(missingDisplayReport.headOnly.evaluation.failureReasons, [.insufficientValidationSamples])
+        XCTAssertEqual(missingDisplayReport.headAndPupil?.evaluation.overallPassed, false)
+        XCTAssertEqual(missingDisplayReport.headAndPupil?.evaluation.failureReasons, [.insufficientValidationSamples])
+        XCTAssertTrue(missingDisplayReport.recommendedRecalibration)
+
+        // 2. 全 10 点中 4 点のみ採取（両画面に 2 点ずつあるが半分未満）→ 誤差 0 でも不合格（サンプル不足）
+        let twoPerDisplayTargets = Array(allTargets.filter { $0.displayUUID == mainDisplay.uuid }.prefix(2))
+            + Array(allTargets.filter { $0.displayUUID == externalDisplay.uuid }.prefix(2))
+        let lessThanHalfSamples = twoPerDisplayTargets.map { target in
+            GazeCalibrationSample(
+                sample: makeFaceSample(yaw: target.point.x / 1000.0, pitch: target.point.y / 1000.0),
+                target: target.point
+            )
+        }
+        let lessThanHalfReport = try XCTUnwrap(
+            GazeValidationEvaluator.evaluate(
+                samples: lessThanHalfSamples,
+                totalValidationPointCount: allTargets.count,
+                displays: displays,
+                cameraID: cameraID,
+                headOnlyModel: headOnly,
+                headAndPupilModel: headAndPupil,
+                visionDiagnostics: VisionHeadPoseDiagnosticsCollector.summarize(samples: lessThanHalfSamples.map(\.sample))
+            )
+        )
+        XCTAssertFalse(lessThanHalfReport.headOnly.evaluation.overallPassed)
+        XCTAssertEqual(lessThanHalfReport.headOnly.evaluation.failureReasons, [.insufficientValidationSamples])
+        XCTAssertEqual(lessThanHalfReport.headAndPupil?.evaluation.overallPassed, false)
+        XCTAssertTrue(lessThanHalfReport.recommendedRecalibration)
+
+        // 3. 単一画面 5 点中 2 点（半分 2.5 に満たない）→ 不合格、3 点（半分以上）→ 合格
+        let singleTargets = ValidationPointGenerator.generate(for: [mainDisplay])
+        let twoOfFiveSamples = singleTargets.prefix(2).map { target in
+            GazeCalibrationSample(
+                sample: makeFaceSample(yaw: target.point.x / 1000.0, pitch: target.point.y / 1000.0),
+                target: target.point
+            )
+        }
+        let twoOfFiveReport = try XCTUnwrap(
+            GazeValidationEvaluator.evaluate(
+                samples: twoOfFiveSamples,
+                totalValidationPointCount: singleTargets.count,
+                displays: [mainDisplay],
+                cameraID: cameraID,
+                headOnlyModel: headOnly,
+                headAndPupilModel: headAndPupil,
+                visionDiagnostics: VisionHeadPoseDiagnosticsCollector.summarize(samples: twoOfFiveSamples.map(\.sample))
+            )
+        )
+        XCTAssertFalse(twoOfFiveReport.headOnly.evaluation.overallPassed)
+        XCTAssertEqual(twoOfFiveReport.headOnly.evaluation.failureReasons, [.insufficientValidationSamples])
+        XCTAssertTrue(twoOfFiveReport.recommendedRecalibration)
+
+        let threeOfFiveSamples = singleTargets.prefix(3).map { target in
+            GazeCalibrationSample(
+                sample: makeFaceSample(yaw: target.point.x / 1000.0, pitch: target.point.y / 1000.0),
+                target: target.point
+            )
+        }
+        let threeOfFiveReport = try XCTUnwrap(
+            GazeValidationEvaluator.evaluate(
+                samples: threeOfFiveSamples,
+                totalValidationPointCount: singleTargets.count,
+                displays: [mainDisplay],
+                cameraID: cameraID,
+                headOnlyModel: headOnly,
+                headAndPupilModel: headAndPupil,
+                visionDiagnostics: VisionHeadPoseDiagnosticsCollector.summarize(samples: threeOfFiveSamples.map(\.sample))
+            )
+        )
+        XCTAssertTrue(threeOfFiveReport.headOnly.evaluation.overallPassed)
+        XCTAssertEqual(threeOfFiveReport.headAndPupil?.evaluation.overallPassed, true)
+        XCTAssertFalse(threeOfFiveReport.recommendedRecalibration)
+    }
+
     // MARK: - 4. 頭のみ vs 瞳補正あり比較 & Vision 診断
 
     func testEvaluatorComparesHeadOnlyAndHeadAndPupilOnSameSamples() throws {
