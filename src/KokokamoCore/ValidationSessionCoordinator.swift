@@ -291,30 +291,8 @@ public final class ValidationSessionCoordinator {
             return
         }
 
-        if report.headOnly.evaluation.failureReasons.contains(.insufficientValidationSamples)
-            || (report.headAndPupil?.evaluation.failureReasons.contains(.insufficientValidationSamples) ?? false) {
-            let required = GazeValidationEvaluator.minimumRequiredSampleCount(
-                totalValidationPointCount: collectionResult.totalTargetCount
-            )
-            let evaluatedCount = min(
-                report.headOnly.metrics.sampleCount,
-                report.headAndPupil?.metrics.sampleCount ?? report.headOnly.metrics.sampleCount
-            )
-            if evaluatedCount < required {
-                notifyCompletion(.failed(.insufficientSamples(required: required, actual: evaluatedCount)))
-            } else {
-                notifyCompletion(
-                    .failed(
-                        .insufficientSamples(
-                            required: GazeValidationEvaluator.minimumSamplesPerDisplay,
-                            actual: 0
-                        )
-                    )
-                )
-            }
-            return
-        }
-
+        // 保存の可否は上の採取点数（`sampleShortage`）だけで決める。モデルごとの予測可能件数の不足は
+        // レポート内の当該モデルの不合格判定に留め、検証結果全体の保存は拒否しない。
         let primaryMetrics = report.summary(for: record.metadata.modelMode)?.metrics
             ?? report.preferredSummary.metrics
         let updatedRecord = record.updatingValidationMetrics(
