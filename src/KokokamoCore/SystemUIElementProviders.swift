@@ -83,11 +83,21 @@ public final class AXUIElementNode: AccessibilityNode, @unchecked Sendable {
         kAXHiddenAttribute,
     ]
 
-    public init(element: AXUIElement) {
+    private let messagingTimeout: TimeInterval
+
+    /// `AXUIElementSetMessagingTimeout` は設定した参照にしか効かないため、ノードごとに適用する。
+    public init(element: AXUIElement, messagingTimeout: TimeInterval = 0.05) {
         self.element = element
+        self.messagingTimeout = messagingTimeout
+        AXUIElementSetMessagingTimeout(element, Float(max(messagingTimeout, 0.01)))
     }
 
     public func readAttributes() -> AccessibilityNodeSnapshot {
+        readAttributes(shouldStop: { false })
+    }
+
+    /// `shouldStop` が真になった後は個別属性の問い合わせを行わず、未取得の属性は欠落扱いにする。
+    func readAttributes(shouldStop: () -> Bool) -> AccessibilityNodeSnapshot {
         var valuesRef: CFArray?
         let status = AXUIElementCopyMultipleAttributeValues(
             element,
@@ -119,14 +129,17 @@ public final class AXUIElementNode: AccessibilityNode, @unchecked Sendable {
         }
 
         // 一括取得に非対応なアプリ向けフォールバック。
-        let role = copyAttribute(kAXRoleAttribute).flatMap(Self.extractString) ?? ""
-        let subrole = copyAttribute(kAXSubroleAttribute).flatMap(Self.extractString)
-        let title = copyAttribute(kAXTitleAttribute).flatMap(Self.extractString)
-        let label = copyAttribute(kAXDescriptionAttribute).flatMap(Self.extractString)
-        let position = copyAttribute(kAXPositionAttribute).flatMap(Self.extractPoint)
-        let size = copyAttribute(kAXSizeAttribute).flatMap(Self.extractSize)
-        let isEnabled = copyAttribute(kAXEnabledAttribute).flatMap(Self.extractBool)
-        let isHidden = copyAttribute(kAXHiddenAttribute).flatMap(Self.extractBool)
+        func copyUnlessStopped(_ attribute: String) -> AnyObject? {
+            shouldStop() ? nil : copyAttribute(attribute)
+        }
+        let role = copyUnlessStopped(kAXRoleAttribute).flatMap(Self.extractString) ?? ""
+        let subrole = copyUnlessStopped(kAXSubroleAttribute).flatMap(Self.extractString)
+        let title = copyUnlessStopped(kAXTitleAttribute).flatMap(Self.extractString)
+        let label = copyUnlessStopped(kAXDescriptionAttribute).flatMap(Self.extractString)
+        let position = copyUnlessStopped(kAXPositionAttribute).flatMap(Self.extractPoint)
+        let size = copyUnlessStopped(kAXSizeAttribute).flatMap(Self.extractSize)
+        let isEnabled = copyUnlessStopped(kAXEnabledAttribute).flatMap(Self.extractBool)
+        let isHidden = copyUnlessStopped(kAXHiddenAttribute).flatMap(Self.extractBool)
         let frame = Self.makeQuartzRect(position: position, size: size)
 
         return AccessibilityNodeSnapshot(
@@ -152,12 +165,16 @@ public final class AXUIElementNode: AccessibilityNode, @unchecked Sendable {
     public func children() -> [any AccessibilityNode] {
         // テーブルやリスト等では画面内要素だけ返す AXVisibleChildren を優先して IPC コストを抑える。
         if let visible = copyElementsAttribute(kAXVisibleChildrenAttribute), !visible.isEmpty {
-            return visible.map(AXUIElementNode.init(element:))
+            return visible.map(makeChild)
         }
         if let allChildren = copyElementsAttribute(kAXChildrenAttribute) {
-            return allChildren.map(AXUIElementNode.init(element:))
+            return allChildren.map(makeChild)
         }
         return []
+    }
+
+    private func makeChild(_ child: AXUIElement) -> AXUIElementNode {
+        AXUIElementNode(element: child, messagingTimeout: messagingTimeout)
     }
 
     private func copyAttribute(_ attribute: String) -> AnyObject? {
@@ -237,7 +254,9 @@ public struct AXUIElementTreeProvider: AccessibilityTreeProviding {
     public func rootNodesByWindowID(
         ownerPID: Int32,
         targetWindows: [WindowInfo],
-        searchBounds: QuartzRect
+        ownerWindows: [WindowInfo],
+        searchBounds: QuartzRect,
+        shouldStop: () -> Bool
     ) -> [UInt32: [any AccessibilityNode]] {
         guard !targetWindows.isEmpty else { return [:] }
 
@@ -246,31 +265,37 @@ public struct AXUIElementTreeProvider: AccessibilityTreeProviding {
 
         var result: [UInt32: [any AccessibilityNode]] = [:]
 
-        let normalTargets = targetWindows.filter { $0.layer < Self.menuBarLayerThreshold }
+        let targetIDs = Set(targetWindows.map(\.windowID))
+        let hasNormalTarget = targetWindows.contains { $0.layer < Self.menuBarLayerThreshold }
         let menuTargets = targetWindows.filter { $0.layer >= Self.menuBarLayerThreshold }
 
-        if !normalTargets.isEmpty {
-            let axWindowNodes = fetchWindowNodes(for: appElement)
-            let descriptors = axWindowNodes.enumerated().map { index, node -> AXWindowDescriptor in
-                let attrs = node.readAttributes()
-                return AXWindowDescriptor(
+        if hasNormalTarget, !shouldStop() {
+            let axWindowNodes = fetchWindowNodes(for: appElement, shouldStop: shouldStop)
+            var descriptors: [AXWindowDescriptor] = []
+            for (index, node) in axWindowNodes.enumerated() {
+                // 途中で打ち切った対応付けは誤割り当てになり得るため、ルートを返さない。
+                if shouldStop() { return [:] }
+                let attrs = node.readAttributes(shouldStop: shouldStop)
+                descriptors.append(AXWindowDescriptor(
                     index: index,
                     frame: attrs.frame,
                     title: attrs.title
-                )
+                ))
             }
+            // 探索対象外（遮蔽・範囲外）のウィンドウも対応付けに含め、
+            // その AXWindow が探索対象のウィンドウへ再割り当てされないようにする。
             let mapping = AXWindowMatcher.match(
                 axWindows: descriptors,
-                to: normalTargets,
+                to: ownerWindows.filter { $0.layer < Self.menuBarLayerThreshold },
                 searchBounds: searchBounds
             )
-            for (windowID, axIndices) in mapping {
+            for (windowID, axIndices) in mapping where targetIDs.contains(windowID) {
                 result[windowID] = axIndices.map { axWindowNodes[$0] }
             }
         }
 
         if !menuTargets.isEmpty {
-            let menuRoots = fetchMenuRootNodes(for: appElement)
+            let menuRoots = fetchMenuRootNodes(for: appElement, shouldStop: shouldStop)
             if !menuRoots.isEmpty, let primaryMenuWindow = menuTargets.first {
                 result[primaryMenuWindow.windowID, default: []].append(contentsOf: menuRoots)
             }
@@ -279,31 +304,46 @@ public struct AXUIElementTreeProvider: AccessibilityTreeProviding {
         return result
     }
 
-    private func fetchWindowNodes(for appElement: AXUIElement) -> [AXUIElementNode] {
+    private func fetchWindowNodes(
+        for appElement: AXUIElement,
+        shouldStop: () -> Bool
+    ) -> [AXUIElementNode] {
         var value: CFTypeRef?
         let status = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &value)
         if status == .success, let elements = value as? [AXUIElement], !elements.isEmpty {
-            return elements.map(AXUIElementNode.init(element:))
+            return elements.map { AXUIElementNode(element: $0, messagingTimeout: messagingTimeout) }
         }
+
+        if shouldStop() { return [] }
 
         var focused: CFTypeRef?
         if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focused) == .success,
            let focusedElement = focused,
            CFGetTypeID(focusedElement) == AXUIElementGetTypeID() {
-            return [AXUIElementNode(element: focusedElement as! AXUIElement)]
+            return [AXUIElementNode(
+                element: focusedElement as! AXUIElement,
+                messagingTimeout: messagingTimeout
+            )]
         }
 
         return []
     }
 
-    private func fetchMenuRootNodes(for appElement: AXUIElement) -> [AXUIElementNode] {
+    private func fetchMenuRootNodes(
+        for appElement: AXUIElement,
+        shouldStop: () -> Bool
+    ) -> [AXUIElementNode] {
         var roots: [AXUIElementNode] = []
         for attribute in [kAXMenuBarAttribute, kAXExtrasMenuBarAttribute] {
+            if shouldStop() { break }
             var value: CFTypeRef?
             if AXUIElementCopyAttributeValue(appElement, attribute as CFString, &value) == .success,
                let element = value,
                CFGetTypeID(element) == AXUIElementGetTypeID() {
-                roots.append(AXUIElementNode(element: element as! AXUIElement))
+                roots.append(AXUIElementNode(
+                    element: element as! AXUIElement,
+                    messagingTimeout: messagingTimeout
+                ))
             }
         }
         return roots
@@ -339,13 +379,8 @@ enum AXWindowMatcher {
 
             for ax in axWindows where !claimedAXIndices.contains(ax.index) {
                 guard let axFrame = ax.frame, !axFrame.isEmpty else { continue }
-                let delta = max(
-                    abs(axFrame.x - cgWindow.bounds.x),
-                    abs(axFrame.y - cgWindow.bounds.y),
-                    abs(axFrame.width - cgWindow.bounds.width),
-                    abs(axFrame.height - cgWindow.bounds.height)
-                )
-                guard delta <= exactFrameTolerance else { continue }
+                guard isSameFrame(axFrame, cgWindow.bounds) else { continue }
+                let delta = frameDelta(axFrame, cgWindow.bounds)
 
                 var score = 100.0 - delta
                 if let cgTitle = cgWindow.title, !cgTitle.isEmpty, ax.title == cgTitle {
@@ -369,6 +404,10 @@ enum AXWindowMatcher {
             guard let axFrame = ax.frame, !axFrame.isEmpty, axFrame.intersects(searchBounds) else {
                 continue
             }
+            // CGWindow と同じ矩形で余った AXWindow は、シート等ではなく画面に出ていない別の通常ウィンドウ。
+            if cgWindows.contains(where: { isSameFrame(axFrame, $0.bounds) }) {
+                continue
+            }
             var bestWindowID: UInt32?
             var bestIoU = 0.0
             for cgWindow in cgWindows {
@@ -385,6 +424,19 @@ enum AXWindowMatcher {
         }
 
         return mapping
+    }
+
+    private static func frameDelta(_ lhs: QuartzRect, _ rhs: QuartzRect) -> Double {
+        max(
+            abs(lhs.x - rhs.x),
+            abs(lhs.y - rhs.y),
+            abs(lhs.width - rhs.width),
+            abs(lhs.height - rhs.height)
+        )
+    }
+
+    private static func isSameFrame(_ lhs: QuartzRect, _ rhs: QuartzRect) -> Bool {
+        frameDelta(lhs, rhs) <= exactFrameTolerance
     }
 }
 

@@ -106,7 +106,9 @@ private struct MockAccessibilityTreeProvider: AccessibilityTreeProviding {
     func rootNodesByWindowID(
         ownerPID: Int32,
         targetWindows: [WindowInfo],
-        searchBounds: QuartzRect
+        ownerWindows: [WindowInfo],
+        searchBounds: QuartzRect,
+        shouldStop: () -> Bool
     ) -> [UInt32: [any AccessibilityNode]] {
         onQuery?(ownerPID)
         var result: [UInt32: [any AccessibilityNode]] = [:]
@@ -119,7 +121,22 @@ private struct MockAccessibilityTreeProvider: AccessibilityTreeProviding {
     }
 }
 
-private final class StepClock: MonotonicClock, @unchecked Sendable {
+private struct ProbingTreeProvider: AccessibilityTreeProviding {
+    let probe: @Sendable ([WindowInfo], [WindowInfo], () -> Bool) -> Void
+
+    func rootNodesByWindowID(
+        ownerPID: Int32,
+        targetWindows: [WindowInfo],
+        ownerWindows: [WindowInfo],
+        searchBounds: QuartzRect,
+        shouldStop: () -> Bool
+    ) -> [UInt32: [any AccessibilityNode]] {
+        probe(targetWindows, ownerWindows, shouldStop)
+        return [:]
+    }
+}
+
+private final class StepClock:MonotonicClock, @unchecked Sendable {
     private let lock = NSLock()
     private var current: TimeInterval
     private let autoAdvancePerNowCall: TimeInterval
@@ -929,6 +946,108 @@ final class UIElementSearchEngineTests: XCTestCase {
         XCTAssertTrue(result.didExpandSearchRange)
         XCTAssertTrue(result.truncationReasons.contains(.timeLimit))
         XCTAssertEqual(result.candidates.compactMap(\.title), ["InitialStageBtn"])
+    }
+
+    func testLeafAtDepthLimitIsNotReportedAsTruncated() async {
+        let window = WindowInfo(
+            windowID: 1,
+            ownerPID: 10,
+            bounds: QuartzRect(x: 0, y: 0, width: 1000, height: 800)
+        )
+        let root = MockAXNode(role: "AXWindow", frame: window.bounds, children: [
+            MockAXNode(role: "AXButton", title: "Leaf", frame: QuartzRect(x: 250, y: 250, width: 80, height: 30)),
+        ])
+        let engine = UIElementSearchEngine(
+            configuration: UIElementSearchConfiguration(minimumCandidateCount: 1, maxDepth: 1),
+            windowListProvider: MockWindowListProvider(windows: [window]),
+            accessibilityProvider: MockAccessibilityTreeProvider(rootsByWindowID: [1: [root]])
+        )
+
+        let result = await engine.search(UIElementSearchRequest(
+            gazePoint: QuartzPoint(x: 290, y: 265),
+            displays: [mainDisplay],
+            overrideInitialRadius: 300
+        ))
+
+        XCTAssertEqual(result.candidates.compactMap(\.title), ["Leaf"])
+        XCTAssertFalse(result.wasTruncated)
+    }
+
+    func testStageMergeKeepsPressableRoleOverCloserParent() async {
+        let window = WindowInfo(
+            windowID: 1,
+            ownerPID: 10,
+            bounds: QuartzRect(x: 0, y: 0, width: 1000, height: 800)
+        )
+        let child = MockAXNode(role: "AXButton", title: "Child", frame: QuartzRect(x: 184, y: 90, width: 40, height: 20))
+        let parent = MockAXNode(
+            role: "AXTextField",
+            title: "Parent",
+            frame: QuartzRect(x: 180, y: 90, width: 40, height: 20),
+            children: [child]
+        )
+        let root = MockAXNode(role: "AXWindow", frame: window.bounds, children: [parent])
+        let engine = UIElementSearchEngine(
+            windowListProvider: MockWindowListProvider(windows: [window]),
+            accessibilityProvider: MockAccessibilityTreeProvider(rootsByWindowID: [1: [root]])
+        )
+
+        let result = await engine.search(UIElementSearchRequest(
+            gazePoint: QuartzPoint(x: 100, y: 100),
+            displays: [mainDisplay],
+            overrideInitialRadius: 100
+        ))
+
+        XCTAssertTrue(result.didExpandSearchRange)
+        XCTAssertEqual(result.candidates.compactMap(\.title), ["Child"])
+    }
+
+    func testProviderReceivesOccludedWindowsForMatching() async {
+        let bounds = QuartzRect(x: 0, y: 0, width: 800, height: 600)
+        let front = WindowInfo(windowID: 1, ownerPID: 10, bounds: bounds)
+        let back = WindowInfo(windowID: 2, ownerPID: 10, bounds: bounds)
+        let queried = LockedFlag()
+        let engine = UIElementSearchEngine(
+            windowListProvider: MockWindowListProvider(windows: [front, back]),
+            accessibilityProvider: ProbingTreeProvider { targets, owners, _ in
+                queried.set(true)
+                XCTAssertEqual(targets.map(\.windowID), [1])
+                XCTAssertEqual(owners.map(\.windowID), [1, 2])
+            }
+        )
+
+        _ = await engine.search(UIElementSearchRequest(
+            gazePoint: QuartzPoint(x: 400, y: 300),
+            displays: [mainDisplay]
+        ))
+
+        XCTAssertTrue(queried.get())
+    }
+
+    func testProviderCanObserveDeadlineDuringRootPreparation() async {
+        let window = WindowInfo(
+            windowID: 1,
+            ownerPID: 10,
+            bounds: QuartzRect(x: 0, y: 0, width: 800, height: 600)
+        )
+        let clock = StepClock()
+        let engine = UIElementSearchEngine(
+            configuration: UIElementSearchConfiguration(timeBudget: 0.10),
+            windowListProvider: MockWindowListProvider(windows: [window]),
+            accessibilityProvider: ProbingTreeProvider { _, _, shouldStop in
+                XCTAssertFalse(shouldStop())
+                clock.advance(by: 0.2)
+                XCTAssertTrue(shouldStop())
+            },
+            clock: clock
+        )
+
+        let result = await engine.search(UIElementSearchRequest(
+            gazePoint: QuartzPoint(x: 400, y: 300),
+            displays: [mainDisplay]
+        ))
+
+        XCTAssertTrue(result.truncationReasons.contains(.timeLimit))
     }
 
     // MARK: - Background Execution & Cancellation

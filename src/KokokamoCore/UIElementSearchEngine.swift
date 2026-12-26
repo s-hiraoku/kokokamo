@@ -75,10 +75,23 @@ public final class UIElementSearchEngine: Sendable {
             )
         }
 
+        let listedWindows = windowListProvider.visibleWindows()
         let visibleWindows = UIElementFilter.filterVisibleWindows(
-            windowListProvider.visibleWindows(),
+            listedWindows,
             request: request,
             configuration: configuration
+        )
+        // AXWindow の対応付けには、除外指定されたウィンドウも必要。
+        var unexcludedRequest = request
+        unexcludedRequest.excludedWindowIDs = []
+        unexcludedRequest.excludedOwnerPIDs = []
+        let windowsByOwnerPID = Dictionary(
+            grouping: UIElementFilter.filterVisibleWindows(
+                listedWindows,
+                request: unexcludedRequest,
+                configuration: configuration
+            ),
+            by: \.ownerPID
         )
 
         var state = TraversalState(
@@ -106,6 +119,7 @@ public final class UIElementSearchEngine: Sendable {
             let stageResult = searchAtRadius(
                 radius: radius,
                 visibleWindows: visibleWindows,
+                windowsByOwnerPID: windowsByOwnerPID,
                 request: request,
                 state: &state,
                 inspectedWindowIDs: &inspectedWindowIDs
@@ -148,6 +162,7 @@ public final class UIElementSearchEngine: Sendable {
     private func searchAtRadius(
         radius: Double,
         visibleWindows: [WindowInfo],
+        windowsByOwnerPID: [Int32: [WindowInfo]],
         request: UIElementSearchRequest,
         state: inout TraversalState,
         inspectedWindowIDs: inout Set<UInt32>
@@ -204,7 +219,9 @@ public final class UIElementSearchEngine: Sendable {
                 let fetched = accessibilityProvider.rootNodesByWindowID(
                     ownerPID: pid,
                     targetWindows: windowsByPID[pid] ?? [entry.window],
-                    searchBounds: searchBounds
+                    ownerWindows: windowsByOwnerPID[pid] ?? [entry.window],
+                    searchBounds: searchBounds,
+                    shouldStop: { state.checkGlobalStop() }
                 )
                 rootsCacheByPID[pid] = fetched
                 rootsByWindowID = fetched
@@ -364,18 +381,18 @@ public final class UIElementSearchEngine: Sendable {
                 }
             }
 
-            // 深さ上限に達していれば子要素を辿らない（他ブランチの探索は継続する）。
-            if current.depth >= state.maxDepth {
-                state.truncationReasons.insert(.depthLimit)
-                continue
-            }
-
             if state.checkGlobalStop() {
                 break
             }
 
             let children = current.node.children()
             guard !children.isEmpty else { continue }
+
+            // 深さ上限では子要素を辿らない（他ブランチの探索は継続する）。
+            if current.depth >= state.maxDepth {
+                state.truncationReasons.insert(.depthLimit)
+                continue
+            }
 
             var childAncestors = current.ancestorNodeIDs
             childAncestors.insert(current.nodeID)
@@ -407,6 +424,11 @@ public final class UIElementSearchEngine: Sendable {
             let rhsPressable = UIElementFilter.hasPressableAction(rhs.actions)
             if lhsPressable != rhsPressable {
                 return lhsPressable
+            }
+            let lhsRole = UIElementFilter.isPressableRole(lhs.role)
+            let rhsRole = UIElementFilter.isPressableRole(rhs.role)
+            if lhsRole != rhsRole {
+                return lhsRole
             }
             return lhs.distanceFromGaze < rhs.distanceFromGaze
         }

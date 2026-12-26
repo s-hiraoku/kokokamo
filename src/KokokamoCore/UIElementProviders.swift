@@ -19,10 +19,16 @@ public protocol WindowListProviding: Sendable {
 /// 指定プロセスのウィンドウに対するアクセシビリティツリー取得元。テストでは差し替える。
 public protocol AccessibilityTreeProviding: Sendable {
     /// 指定 PID に属する対象ウィンドウ群の探索ルートノードをウィンドウ ID ごとに返す。
+    /// - Parameters:
+    ///   - targetWindows: ルートを返す対象ウィンドウ。
+    ///   - ownerWindows: 同一 PID の全可視ウィンドウ（対象外を含む、前面順）。対応付けに使う。
+    ///   - shouldStop: 時間・ノード数の上限到達やキャンセルで真になる。IPC の前に確認する。
     func rootNodesByWindowID(
         ownerPID: Int32,
         targetWindows: [WindowInfo],
-        searchBounds: QuartzRect
+        ownerWindows: [WindowInfo],
+        searchBounds: QuartzRect,
+        shouldStop: () -> Bool
     ) -> [UInt32: [any AccessibilityNode]]
 }
 
