@@ -379,6 +379,24 @@ final class FaceCapturePipelineTests: XCTestCase {
         XCTAssertEqual(pipeline.pipelineState, .stopped)
     }
 
+    /// アプリは開始に失敗すると `stop()` するため、同じ理由の再試行でも再び通知される必要がある。
+    func testRestartAfterStopNotifiesSameFailureStateAgain() {
+        let pipeline = FaceCapturePipeline(
+            cameraDiscovery: MockCameraDiscovery(cameras: []),
+            authorizationChecker: MockCameraAuthorizationChecker(status: .authorized),
+            sessionController: MockCameraSessionController(),
+            powerAndLockObserver: MockPowerAndLockObserver()
+        )
+        var states: [CapturePipelineState] = []
+        pipeline.onPipelineStateChange = { states.append($0) }
+
+        pipeline.start()
+        pipeline.stop()
+        pipeline.start()
+
+        XCTAssertEqual(states, [.noCamera, .stopped, .noCamera])
+    }
+
     func testStopDuringPermissionRequestKeepsPipelineStopped() async {
         let auth = MockCameraAuthorizationChecker(status: .notDetermined)
         let session = MockCameraSessionController()

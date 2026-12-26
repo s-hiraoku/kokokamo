@@ -393,6 +393,38 @@ final class CalibrationCollectionStateMachineTests: XCTestCase {
         }
     }
 
+    func testManualConfirmNeverUsesSaccadeWaitFrames() {
+        var machine = CalibrationCollectionStateMachine(targets: makeTargets(count: 1))
+        machine.start(at: 0.0)
+
+        _ = machine.ingest(sample: makeSample(timestamp: 0.1), at: 0.1)
+        let confirm = machine.confirmCurrentPoint(at: 0.2)
+
+        XCTAssertEqual(confirm.finalizedPoint?.resolution, .skipped(.manualConfirmWithoutValidSamples))
+        XCTAssertNil(confirm.finalizedPoint?.sample)
+    }
+
+    func testDelayedFramesAreJudgedByCaptureTimeAndNextPointStartsAtProcessingTime() {
+        let config = CalibrationCollectionConfiguration(
+            saccadeWaitDuration: 0.5,
+            pointTimeout: 4.0,
+            requiredStableSamples: 1
+        )
+        var machine = CalibrationCollectionStateMachine(targets: makeTargets(count: 2), configuration: config)
+        machine.start(at: 0.0)
+
+        // 0.4 秒で撮影され 0.6 秒に届いたフレームはサッカード待ちとして破棄する。
+        let delayed = machine.ingest(sample: makeSample(timestamp: 0.4), at: 0.4, now: 0.6)
+        XCTAssertNil(delayed.finalizedPoint)
+
+        let done = machine.ingest(sample: makeSample(timestamp: 0.7), at: 0.7, now: 0.9)
+        XCTAssertNotNil(done.finalizedPoint)
+
+        // 次点は処理時刻 0.9 に始まるため、1.3 秒の撮影はまだサッカード待ち。
+        let early = machine.ingest(sample: makeSample(timestamp: 1.3), at: 1.3, now: 1.5)
+        XCTAssertNil(early.finalizedPoint)
+    }
+
     func testCancelEscTerminatesSessionImmediatelyAndIgnoresSubsequentEvents() {
         var machine = CalibrationCollectionStateMachine(targets: makeTargets(count: 2))
         machine.start(at: 0.0)

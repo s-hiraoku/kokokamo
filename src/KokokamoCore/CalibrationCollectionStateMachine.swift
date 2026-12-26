@@ -128,6 +128,11 @@ public struct CalibrationCollectionResult: Hashable, Sendable {
         outcomes.compactMap(\.sample)
     }
 
+    /// 指定した画面の点で収集できたサンプル。
+    public func collectedSamples(onDisplay displayUUID: String) -> [GazeCalibrationSample] {
+        outcomes.filter { $0.target.displayUUID == displayUUID }.compactMap(\.sample)
+    }
+
     public var totalTargetCount: Int { outcomes.count }
     public var collectedCount: Int { collectedSamples.count }
     public var skippedCount: Int { outcomes.count - collectedCount }
@@ -396,7 +401,6 @@ public struct CalibrationCollectionStateMachine: Sendable {
     private var stableWindow: [FaceFeatureSample] = []
     private var postSaccadeValidSamples: [FaceFeatureSample] = []
     private var pendingDivergentSample: FaceFeatureSample?
-    private var lastValidSaccadeSample: FaceFeatureSample?
     private var lastFaceDetected: Bool = false
     private var lastBlinking: Bool = false
 
@@ -429,12 +433,17 @@ public struct CalibrationCollectionStateMachine: Sendable {
     }
 
     /// カメラから得られた 1 フレームの顔特徴量（未検出時は `nil`）を入力する。
+    ///
+    /// `timestamp` はフレームの撮影時刻で、サッカード待ちと前点フレームの判定に使う。
+    /// `now` は処理時刻で、タイムアウトと次点の開始時刻に使う（省略時は `timestamp`）。
     @discardableResult
     public mutating func ingest(
         sample: FaceFeatureSample?,
-        at timestamp: TimeInterval
+        at timestamp: TimeInterval,
+        now: TimeInterval? = nil
     ) -> CalibrationCollectionUpdate {
-        guard case .active(let target, _) = state, timestamp.isFinite else {
+        let now = now ?? timestamp
+        guard case .active(let target, _) = state, timestamp.isFinite, now.isFinite else {
             return CalibrationCollectionUpdate(state: state)
         }
         // 点切替より古いフレーム（処理遅延で遅れて届いた前点のフレーム）は破棄する。
@@ -442,21 +451,13 @@ public struct CalibrationCollectionStateMachine: Sendable {
             return CalibrationCollectionUpdate(state: state)
         }
 
-        let elapsed = timestamp - pointStartedAt
-        if elapsed >= configuration.pointTimeout {
-            return finalizeByTimeout(target: target, at: timestamp)
+        if now - pointStartedAt >= configuration.pointTimeout {
+            return finalizeByTimeout(target: target, at: now)
         }
 
-        if elapsed < configuration.saccadeWaitDuration {
-            // サッカード待ち期間のフレームは自動収集・タイムアウト用バッファには一切入れない。
-            if let sample, isValidForCollection(sample) {
-                lastValidSaccadeSample = sample
-            }
-            let progress = configuration.saccadeWaitDuration > 0
-                ? min(max(elapsed / configuration.saccadeWaitDuration, 0), 1)
-                : 1.0
-            state = .active(target: target, phase: .waitingSaccade(progress: progress))
-            return CalibrationCollectionUpdate(state: state)
+        // サッカード待ち中に撮影されたフレームは一切使わず、表示の進捗だけを進める。
+        if timestamp - pointStartedAt < configuration.saccadeWaitDuration {
+            return tick(at: now)
         }
 
         // サッカード待ち完了後の評価・収集フェーズ。
@@ -510,7 +511,7 @@ public struct CalibrationCollectionStateMachine: Sendable {
         updateStableWindow(with: sample)
 
         if stableWindow.count >= configuration.requiredStableSamples {
-            return finalizeAutoStable(target: target, at: timestamp)
+            return finalizeAutoStable(target: target, at: now)
         }
 
         state = .active(
@@ -576,9 +577,6 @@ public struct CalibrationCollectionStateMachine: Sendable {
         } else if !postSaccadeValidSamples.isEmpty {
             candidateSamples = postSaccadeValidSamples
             applyOutlierFilter = true
-        } else if let saccadeSample = lastValidSaccadeSample {
-            candidateSamples = [saccadeSample]
-            applyOutlierFilter = false
         } else {
             let outcome = CalibrationPointOutcome(
                 target: target,
@@ -762,7 +760,6 @@ public struct CalibrationCollectionStateMachine: Sendable {
         stableWindow.removeAll(keepingCapacity: true)
         postSaccadeValidSamples.removeAll(keepingCapacity: true)
         pendingDivergentSample = nil
-        lastValidSaccadeSample = nil
         lastFaceDetected = false
         lastBlinking = false
     }

@@ -75,6 +75,17 @@ public enum CalibrationFinalizer {
             )
         }
 
+        // 合計だけでは、ある画面の点がすべて欠けても通過するため、画面ごとにも確認する。
+        for target in collection.outcomes.map(\.target) {
+            let count = collection.collectedSamples(onDisplay: target.displayUUID).count
+            guard count >= GazeEstimationModel.minimumTrainingSamples else {
+                throw CalibrationSessionError.insufficientSamples(
+                    required: GazeEstimationModel.minimumTrainingSamples,
+                    actual: count
+                )
+            }
+        }
+
         let resolvedHeadOnlyConfig = GazeModelConfiguration(
             mode: .headOnly,
             headRegularization: headOnlyConfiguration.headRegularization,
@@ -267,9 +278,12 @@ public final class CalibrationSessionCoordinator {
     }
 
     /// 顔特徴量サンプル（未検出時は `nil`）を現在のセッションへ供給する。
+    ///
+    /// `sample.timestamp` は `clock` と同じ時間軸の撮影時刻であること。
     public func ingest(sample: FaceFeatureSample?) {
         guard isRunning, var machine = stateMachine else { return }
-        let update = machine.ingest(sample: sample, at: clock())
+        let now = clock()
+        let update = machine.ingest(sample: sample, at: sample?.timestamp ?? now, now: now)
         stateMachine = machine
         applyUpdate(update)
     }
@@ -282,6 +296,13 @@ public final class CalibrationSessionCoordinator {
         case .noFace:
             ingest(sample: nil)
         }
+    }
+
+    /// 開始時のカメラが使えなくなった（停止・喪失・別カメラへの切替）場合はセッションを中止する。
+    /// 別カメラのフレームが開始時のカメラのモデルへ混ざることを防ぐ。
+    public func handle(pipelineState: CapturePipelineState) {
+        guard isRunning, pipelineState.activeCamera?.id != activeKey?.cameraID else { return }
+        cancel()
     }
 
     /// 定期経過処理（サッカード進捗更新・タイムアウト処理）。

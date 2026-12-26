@@ -129,32 +129,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .running(let camera):
                 beginCalibration(with: camera)
             case .unauthorized:
-                pendingCalibrationStart = false
-                updateStatus("カメラ権限が許可されていません")
+                abortPendingCalibration("カメラ権限が許可されていません")
             case .noCamera:
-                pendingCalibrationStart = false
-                updateStatus("利用可能なカメラが見つかりません")
+                abortPendingCalibration("利用可能なカメラが見つかりません")
             case .failed(let message):
-                pendingCalibrationStart = false
-                updateStatus("カメラ起動エラー: \(message)")
+                abortPendingCalibration("カメラ起動エラー: \(message)")
             case .pausedByUser:
                 capturePipeline.resume()
             case .suspended:
-                pendingCalibrationStart = false
-                updateStatus("スリープまたは画面ロック中のため開始できません")
+                abortPendingCalibration("スリープまたは画面ロック中のため開始できません")
             case .stopped:
                 break
             }
             return
         }
 
-        if calibrationCoordinator.isRunning, !state.isRunning {
-            calibrationCoordinator.ingest(sample: nil)
+        if calibrationCoordinator.isRunning {
+            calibrationCoordinator.handle(pipelineState: state)
+            if !calibrationCoordinator.isRunning {
+                updateStatus("カメラが停止または切り替わったため中止しました")
+            }
         }
+    }
+
+    /// 開始待ちを取り消す。後からカメラが勝手に起動しないようパイプラインも止める。
+    private func abortPendingCalibration(_ message: String) {
+        pendingCalibrationStart = false
+        capturePipeline.stop()
+        updateStatus(message)
     }
 
     private func handleCalibrationCompletion(_ outcome: CalibrationSessionOutcome) {
         calibrateMenuItem?.title = "9点キャリブレーションを開始"
+        // このアプリでカメラを使うのはキャリブレーション中だけなので、終了したら止める。
+        capturePipeline.stop()
 
         switch outcome {
         case .completed(let result):

@@ -290,6 +290,74 @@ final class CalibrationSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(try store.allRecords().count, 0)
     }
 
+    func testCameraSwitchOrLossCancelsSessionWithoutSaving() throws {
+        let camera = CameraDeviceInfo(id: cameraID, localizedName: "Built-in", isBuiltIn: true)
+        let other = CameraDeviceInfo(
+            id: CameraIdentifier(uniqueID: "usb"),
+            localizedName: "USB",
+            isBuiltIn: false
+        )
+
+        for lostState in [CapturePipelineState.running(other), .noCamera] {
+            let store = JSONCalibrationStore(directoryURL: temporaryDirectory)
+            let coordinator = CalibrationSessionCoordinator(
+                displayProvider: MockDisplayProvider(displays: [mainDisplay]),
+                store: store,
+                overlayPresenter: MockOverlayPresenter(),
+                tickInterval: 0,
+                clock: { 0 }
+            )
+            var outcome: CalibrationSessionOutcome?
+            coordinator.onCompletion = { outcome = $0 }
+            coordinator.start(cameraID: cameraID)
+
+            coordinator.handle(pipelineState: .running(camera))
+            XCTAssertTrue(coordinator.isRunning)
+
+            coordinator.handle(pipelineState: lostState)
+            XCTAssertFalse(coordinator.isRunning)
+            XCTAssertEqual(outcome, .cancelled)
+            XCTAssertEqual(try store.allRecords().count, 0)
+        }
+    }
+
+    func testFinalizeRejectsDisplayWithoutEnoughSamplesBeforeSaving() throws {
+        let store = JSONCalibrationStore(directoryURL: temporaryDirectory)
+        var rng = SeededRNG(seed: 5)
+        let targets = CalibrationPointGenerator.generate(for: [mainDisplay, externalDisplay], using: &rng)
+        let outcomes = targets.map { target -> CalibrationPointOutcome in
+            guard target.displayUUID == mainDisplay.uuid else {
+                return CalibrationPointOutcome(
+                    target: target,
+                    sample: nil,
+                    resolution: .skipped(.timeoutWithoutValidSamples)
+                )
+            }
+            return CalibrationPointOutcome(
+                target: target,
+                sample: GazeCalibrationSample(
+                    sample: syntheticFaceSample(for: target.point, timestamp: 0),
+                    target: target.point
+                ),
+                resolution: .autoStable(frameCount: 1)
+            )
+        }
+
+        XCTAssertThrowsError(
+            try CalibrationFinalizer.finalize(
+                collection: CalibrationCollectionResult(outcomes: outcomes),
+                key: CalibrationKey(cameraID: cameraID, displays: [mainDisplay, externalDisplay]),
+                store: store
+            )
+        ) { error in
+            XCTAssertEqual(
+                error as? CalibrationSessionError,
+                .insufficientSamples(required: GazeEstimationModel.minimumTrainingSamples, actual: 0)
+            )
+        }
+        XCTAssertEqual(try store.allRecords().count, 0)
+    }
+
     func testOverlayLayoutCoordinateMappingAndHUDPlacement() {
         let leftDisplay = DisplayInfo(
             uuid: "LEFT",
