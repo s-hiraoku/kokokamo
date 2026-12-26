@@ -48,17 +48,21 @@ public struct CalibrationRecord: Hashable, Codable, Sendable {
     public let schemaVersion: Int
     public let key: CalibrationKey
     public let modelParameters: GazeModelParameters
+    /// 比較検証用（頭のみモデル）のパラメータ。`modelParameters` が `.headAndPupil` のときに併せて保存する。
+    public let headOnlyModelParameters: GazeModelParameters?
     public let metadata: CalibrationMetadata
 
     public init(
         schemaVersion: Int = currentSchemaVersion,
         key: CalibrationKey,
         modelParameters: GazeModelParameters,
+        headOnlyModelParameters: GazeModelParameters? = nil,
         metadata: CalibrationMetadata
     ) {
         self.schemaVersion = schemaVersion
         self.key = key
         self.modelParameters = modelParameters
+        self.headOnlyModelParameters = headOnlyModelParameters
         self.metadata = metadata
     }
 
@@ -66,6 +70,7 @@ public struct CalibrationRecord: Hashable, Codable, Sendable {
     public init(
         key: CalibrationKey,
         model: GazeEstimationModel,
+        headOnlyModel: GazeEstimationModel? = nil,
         calibrationPointCount: Int,
         validationMetrics: GazeEvaluationMetrics? = nil,
         createdAt: Date = Date()
@@ -74,6 +79,7 @@ public struct CalibrationRecord: Hashable, Codable, Sendable {
             schemaVersion: Self.currentSchemaVersion,
             key: key,
             modelParameters: model.parameters,
+            headOnlyModelParameters: headOnlyModel?.parameters,
             metadata: CalibrationMetadata(
                 createdAt: createdAt,
                 modelMode: model.mode,
@@ -86,6 +92,17 @@ public struct CalibrationRecord: Hashable, Codable, Sendable {
     /// 保存済みパラメータから推論用モデルを復元する。
     public func makeModel() throws -> GazeEstimationModel {
         try GazeEstimationModel(parameters: modelParameters)
+    }
+
+    /// 比較検証用の頭のみモデルを復元する。主モデル自体が `.headOnly` の場合はそれを返す。
+    public func makeHeadOnlyModel() throws -> GazeEstimationModel? {
+        if let headOnlyModelParameters {
+            return try GazeEstimationModel(parameters: headOnlyModelParameters)
+        }
+        if modelParameters.mode == .headOnly {
+            return try GazeEstimationModel(parameters: modelParameters)
+        }
+        return nil
     }
 }
 
@@ -174,8 +191,7 @@ public final class JSONCalibrationStore: CalibrationStoring, @unchecked Sendable
 
     public func save(_ record: CalibrationRecord) throws {
         try lock.withLock {
-            guard record.modelParameters.isValid,
-                  record.metadata.modelMode == record.modelParameters.mode else {
+            guard Self.hasValidParameters(record) else {
                 throw CalibrationStoreError.invalidModelParameters
             }
             guard record.schemaVersion == Self.supportedSchemaVersion else {
@@ -199,7 +215,7 @@ public final class JSONCalibrationStore: CalibrationStoring, @unchecked Sendable
             guard let matched = records.first(where: { $0.key == key }) else {
                 return .uncalibrated
             }
-            guard matched.modelParameters.isValid else {
+            guard Self.hasValidParameters(matched) else {
                 throw CalibrationStoreError.invalidModelParameters
             }
             return .calibrated(matched)
@@ -266,11 +282,24 @@ public final class JSONCalibrationStore: CalibrationStoring, @unchecked Sendable
             guard record.schemaVersion == Self.supportedSchemaVersion else {
                 throw CalibrationStoreError.unsupportedSchemaVersion(record.schemaVersion)
             }
-            guard record.modelParameters.isValid else {
+            guard Self.hasValidParameters(record) else {
                 throw CalibrationStoreError.invalidModelParameters
             }
         }
         return envelope.records
+    }
+
+    private static func hasValidParameters(_ record: CalibrationRecord) -> Bool {
+        guard record.modelParameters.isValid,
+              record.metadata.modelMode == record.modelParameters.mode else {
+            return false
+        }
+        if let headOnly = record.headOnlyModelParameters {
+            guard headOnly.isValid, headOnly.mode == .headOnly else {
+                return false
+            }
+        }
+        return true
     }
 
     private func persist(records: [CalibrationRecord]) throws {
