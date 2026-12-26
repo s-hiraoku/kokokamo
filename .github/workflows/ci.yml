@@ -15,7 +15,7 @@ concurrency:
 jobs:
   build-and-test:
     # arm64 の macOS ランナーは混雑で割り当てられず、始まる前に取り消されることが多い
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
