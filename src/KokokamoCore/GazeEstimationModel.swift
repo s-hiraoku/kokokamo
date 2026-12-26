@@ -166,6 +166,10 @@ public struct GazeEvaluationMetrics: Hashable, Codable, Sendable {
     public let maxError: Double
     /// 推定点が正解と同じ画面の内側に入った割合（0.0〜1.0）。画面外の推定は命中にしない。画面情報なしの場合は nil。
     public let displayHitRate: Double?
+    /// 各検証点の誤差を該当ディスプレイ短辺で割った比の中央値。画面情報なしの場合は nil。
+    public let medianShortSideRatio: Double?
+    /// 各検証点の誤差を該当ディスプレイ短辺で割った比の 90 パーセンタイル。画面情報なしの場合は nil。
+    public let p90ShortSideRatio: Double?
 
     public init(
         sampleCount: Int,
@@ -173,7 +177,9 @@ public struct GazeEvaluationMetrics: Hashable, Codable, Sendable {
         medianError: Double,
         p90Error: Double,
         maxError: Double,
-        displayHitRate: Double? = nil
+        displayHitRate: Double? = nil,
+        medianShortSideRatio: Double? = nil,
+        p90ShortSideRatio: Double? = nil
     ) {
         self.sampleCount = sampleCount
         self.meanError = meanError
@@ -181,6 +187,14 @@ public struct GazeEvaluationMetrics: Hashable, Codable, Sendable {
         self.p90Error = p90Error
         self.maxError = maxError
         self.displayHitRate = displayHitRate
+        self.medianShortSideRatio = medianShortSideRatio
+        self.p90ShortSideRatio = p90ShortSideRatio
+    }
+
+    /// 候補表示範囲の安全側下限半径（`UIElementSearchRequest.validationErrorMargin`）として参照できる測定ズレ（p90 誤差）。
+    public var recommendedSearchErrorMargin: Double? {
+        guard p90Error.isFinite, p90Error > 0 else { return nil }
+        return p90Error
     }
 }
 
@@ -416,6 +430,8 @@ public struct GazeEstimationModel: Hashable, Sendable {
     ) -> GazeEvaluationMetrics? {
         var errors: [Double] = []
         errors.reserveCapacity(samples.count)
+        var shortSideRatios: [Double] = []
+        shortSideRatios.reserveCapacity(samples.count)
         var displayChecks = 0
         var displayHits = 0
 
@@ -430,6 +446,10 @@ public struct GazeEstimationModel: Hashable, Sendable {
 
             if let displays, !displays.isEmpty,
                let targetDisplay = Self.displayContaining(point: item.target, in: displays) {
+                let shortSide = min(targetDisplay.frame.width, targetDisplay.frame.height)
+                if shortSide.isFinite, shortSide > 0 {
+                    shortSideRatios.append(distance / shortSide)
+                }
                 displayChecks += 1
                 let predictedDisplay = Self.displayContaining(point: predicted, in: displays)
                 if predictedDisplay?.uuid.uppercased() == targetDisplay.uuid.uppercased() {
@@ -445,6 +465,9 @@ public struct GazeEstimationModel: Hashable, Sendable {
         let p90 = Self.percentile(sorted: sorted, p: 0.9)
         let maxError = sorted[sorted.count - 1]
         let hitRate = displayChecks > 0 ? Double(displayHits) / Double(displayChecks) : nil
+        let sortedRatios = shortSideRatios.sorted()
+        let medianRatio = sortedRatios.isEmpty ? nil : Self.percentile(sorted: sortedRatios, p: 0.5)
+        let p90Ratio = sortedRatios.isEmpty ? nil : Self.percentile(sorted: sortedRatios, p: 0.9)
 
         return GazeEvaluationMetrics(
             sampleCount: sorted.count,
@@ -452,7 +475,9 @@ public struct GazeEstimationModel: Hashable, Sendable {
             medianError: median,
             p90Error: p90,
             maxError: maxError,
-            displayHitRate: hitRate
+            displayHitRate: hitRate,
+            medianShortSideRatio: medianRatio,
+            p90ShortSideRatio: p90Ratio
         )
     }
 

@@ -27,17 +27,46 @@ public struct CalibrationMetadata: Hashable, Codable, Sendable {
     public let modelMode: GazeModelMode
     public let calibrationPointCount: Int
     public let validationMetrics: GazeEvaluationMetrics?
+    /// 比較検証用（頭のみモデル）の検証誤差指標。
+    public let headOnlyValidationMetrics: GazeEvaluationMetrics?
+    /// 検証点測定を実施した日時。
+    public let validationMeasuredAt: Date?
 
     public init(
         createdAt: Date = Date(),
         modelMode: GazeModelMode,
         calibrationPointCount: Int,
-        validationMetrics: GazeEvaluationMetrics? = nil
+        validationMetrics: GazeEvaluationMetrics? = nil,
+        headOnlyValidationMetrics: GazeEvaluationMetrics? = nil,
+        validationMeasuredAt: Date? = nil
     ) {
         self.createdAt = createdAt
         self.modelMode = modelMode
         self.calibrationPointCount = calibrationPointCount
         self.validationMetrics = validationMetrics
+        self.headOnlyValidationMetrics = headOnlyValidationMetrics
+        self.validationMeasuredAt = validationMeasuredAt
+    }
+
+    /// 候補表示範囲の計算材料（`UIElementSearchRequest.validationErrorMargin`）として参照する測定ズレ。
+    public var recommendedSearchErrorMargin: Double? {
+        validationMetrics?.recommendedSearchErrorMargin
+    }
+
+    /// 測定された検証誤差でメタデータを更新したコピーを返す。
+    public func updatingValidationMetrics(
+        _ validationMetrics: GazeEvaluationMetrics?,
+        headOnlyValidationMetrics: GazeEvaluationMetrics? = nil,
+        measuredAt: Date? = Date()
+    ) -> CalibrationMetadata {
+        CalibrationMetadata(
+            createdAt: createdAt,
+            modelMode: modelMode,
+            calibrationPointCount: calibrationPointCount,
+            validationMetrics: validationMetrics,
+            headOnlyValidationMetrics: headOnlyValidationMetrics ?? self.headOnlyValidationMetrics,
+            validationMeasuredAt: measuredAt
+        )
     }
 }
 
@@ -73,6 +102,8 @@ public struct CalibrationRecord: Hashable, Codable, Sendable {
         headOnlyModel: GazeEstimationModel? = nil,
         calibrationPointCount: Int,
         validationMetrics: GazeEvaluationMetrics? = nil,
+        headOnlyValidationMetrics: GazeEvaluationMetrics? = nil,
+        validationMeasuredAt: Date? = nil,
         createdAt: Date = Date()
     ) {
         self.init(
@@ -84,7 +115,28 @@ public struct CalibrationRecord: Hashable, Codable, Sendable {
                 createdAt: createdAt,
                 modelMode: model.mode,
                 calibrationPointCount: calibrationPointCount,
-                validationMetrics: validationMetrics
+                validationMetrics: validationMetrics,
+                headOnlyValidationMetrics: headOnlyValidationMetrics,
+                validationMeasuredAt: validationMeasuredAt
+            )
+        )
+    }
+
+    /// 測定された検証誤差をメタデータへ反映した新しいレコードを返す。
+    public func updatingValidationMetrics(
+        _ validationMetrics: GazeEvaluationMetrics?,
+        headOnlyValidationMetrics: GazeEvaluationMetrics? = nil,
+        measuredAt: Date? = Date()
+    ) -> CalibrationRecord {
+        CalibrationRecord(
+            schemaVersion: schemaVersion,
+            key: key,
+            modelParameters: modelParameters,
+            headOnlyModelParameters: headOnlyModelParameters,
+            metadata: metadata.updatingValidationMetrics(
+                validationMetrics,
+                headOnlyValidationMetrics: headOnlyValidationMetrics,
+                measuredAt: measuredAt
             )
         )
     }
