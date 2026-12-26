@@ -5,7 +5,7 @@ import ColorSync
 public enum DisplayQueryError: Error, Equatable {
     /// CGGetActiveDisplayList が失敗した。
     case listUnavailable(CGError)
-    /// 取得の途中でディスプレイの数が変わった。
+    /// 取得の途中でディスプレイの構成が変わった（数の変化や取り外し）。
     case configurationChanged
     /// 永続 UUID を取得できないディスプレイがあった。
     case uuidUnavailable(CGDirectDisplayID)
@@ -31,6 +31,10 @@ public struct SystemDisplayProvider: DisplayProviding {
                 throw DisplayQueryError.uuidUnavailable(id)
             }
             let bounds = CGDisplayBounds(id)
+            // ID の列挙後に取り外された画面は CGRectZero になる。
+            guard !bounds.isEmpty else {
+                throw DisplayQueryError.configurationChanged
+            }
             return DisplayInfo(
                 uuid: CFUUIDCreateString(nil, uuid) as String,
                 frame: QuartzRect(
