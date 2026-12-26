@@ -18,7 +18,8 @@ public struct DisplayInfo: Hashable, Sendable {
 /// ディスプレイ一覧の取得元。テストでは差し替える。
 @MainActor
 public protocol DisplayProviding {
-    func currentDisplays() -> [DisplayInfo]
+    /// 一覧の全体を取得できないときは throw する。空の配列は画面がないことを表す。
+    func currentDisplays() throws -> [DisplayInfo]
 }
 
 /// 画面構成を表す永続キー。UUID・配置・論理解像度だけを持ち、並び順に依存しない。
