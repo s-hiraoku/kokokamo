@@ -130,6 +130,8 @@ public struct InputControlStateMachine: Sendable {
     public private(set) var activeBindingsByKeyCode: [PhysicalKeyCode: CandidateLabelBinding] = [:]
 
     private var pressedModifierKeys: Set<ModifierKey> = []
+    /// 押下中の通常キー。押下順によらず、通常キーと重なる単押し修飾キータップを不成立にする。
+    private var heldKeyCodes: Set<PhysicalKeyCode> = []
     private var pendingSingleModifierTap: PendingSingleModifierTap?
     /// `keyDown` を消費した物理キー集合。対応するオートリピートや `keyUp` が前面アプリへ漏れるのを防ぐ。
     private var consumedKeyDownCodes: Set<PhysicalKeyCode> = []
@@ -166,6 +168,11 @@ public struct InputControlStateMachine: Sendable {
         pendingSingleModifierTap = nil
         consumedModifierKeyCode = nil
         return .closeCandidates(reason)
+    }
+
+    /// 監視停止中は `keyUp` を受け取れないため、追跡中の通常キー押下状態を破棄する。
+    mutating func resetHeldKeys() {
+        heldKeyCodes = []
     }
 
     /// 単一イベントを処理し、イベント消費有無と上位アクションを返す。
@@ -249,12 +256,12 @@ public struct InputControlStateMachine: Sendable {
         }
 
         if isKeyDown {
-            // 他の修飾キーが押されていない純粋な単押しのみ候補にする。
+            // 他の修飾キーも通常キーも押されていない純粋な単押しのみ候補にする。
             let otherPrimaryModifiers = modifiers.primaryModifiers.subtracting(targetModifier.modifierFlag)
             let otherDeviceFlags = maskedDeviceFlags & ~targetModifier.deviceFlagMask
             let otherTrackedModifiers = pressedModifierKeys.subtracting([targetModifier])
 
-            if otherPrimaryModifiers.isEmpty && otherDeviceFlags == 0 && otherTrackedModifiers.isEmpty {
+            if otherPrimaryModifiers.isEmpty && otherDeviceFlags == 0 && otherTrackedModifiers.isEmpty && heldKeyCodes.isEmpty {
                 let shouldConsume = isCandidateModeActive
                 pendingSingleModifierTap = PendingSingleModifierTap(
                     modifier: targetModifier,
@@ -316,6 +323,8 @@ public struct InputControlStateMachine: Sendable {
         modifiers: ModifierFlags,
         isAutoRepeat: Bool
     ) -> InputEventDecision {
+        heldKeyCodes.insert(keyCode)
+
         // いかなる通常キーの押下でも、保留中の単押し修飾キータップはショートカット併用とみなし無効化する。
         if pendingSingleModifierTap != nil {
             pendingSingleModifierTap?.invalidated = true
@@ -388,6 +397,10 @@ public struct InputControlStateMachine: Sendable {
 
         // 4. 現在のラベルに割り当てられている物理キー（修飾キーなし・IME 非依存）
         if primaryModifiers.isEmpty, let binding = activeBindingsByKeyCode[keyCode] {
+            // 候補表示前から押し続けているキーのオートリピートは選択とみなさず、前面アプリへ通す。
+            if isAutoRepeat {
+                return .passThrough
+            }
             consumedKeyDownCodes.insert(keyCode)
             isCandidateModeActive = false
             activeBindingsByKeyCode = [:]
@@ -410,6 +423,7 @@ public struct InputControlStateMachine: Sendable {
     }
 
     private mutating func handleKeyUp(keyCode: PhysicalKeyCode) -> InputEventDecision {
+        heldKeyCodes.remove(keyCode)
         if consumedKeyDownCodes.remove(keyCode) != nil {
             return .consume
         }
@@ -451,6 +465,7 @@ public struct InputControlStateMachine: Sendable {
         // タイムアウト中に取りこぼしたキー状態をクリアして固着を防ぐ。
         pendingSingleModifierTap = nil
         consumedKeyDownCodes = []
+        heldKeyCodes = []
         consumedModifierKeyCode = nil
         pressedModifierKeys = []
         return InputEventDecision(
@@ -462,6 +477,7 @@ public struct InputControlStateMachine: Sendable {
     private mutating func handleTapDisabledByUserInput() -> InputEventDecision {
         pendingSingleModifierTap = nil
         consumedKeyDownCodes = []
+        heldKeyCodes = []
         consumedModifierKeyCode = nil
         pressedModifierKeys = []
         var actions: [InputControlAction] = []

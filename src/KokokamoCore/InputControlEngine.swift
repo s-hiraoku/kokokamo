@@ -110,6 +110,7 @@ public final class InputControlEngine: @unchecked Sendable {
         let handler: (@Sendable (InputControlAction) -> Void)?
         lock.lock()
         closeAction = stateMachine.closeCandidateMode(reason: .explicit)
+        stateMachine.resetHeldKeys()
         handler = actionHandler
         lock.unlock()
 

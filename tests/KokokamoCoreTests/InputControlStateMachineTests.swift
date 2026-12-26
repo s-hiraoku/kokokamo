@@ -284,6 +284,59 @@ final class InputControlStateMachineTests: XCTestCase {
         XCTAssertFalse(machine.isCandidateModeActive)
     }
 
+    // MARK: - Held Keys
+
+    func testSingleModifierTapDoesNotFireWhileNormalKeyIsHeld() {
+        for isActive in [false, true] {
+            var machine = InputControlStateMachine()
+            if isActive {
+                machine.activateCandidateMode(bindings: pageOneBindings)
+            }
+            // 未割当キーは候補を閉じるため、候補表示中は表示を保つ Tab を使う。
+            let held: PhysicalKeyCode = isActive ? .tab : .space
+            _ = machine.handle(.keyDown(keyCode: held, modifiers: [], timestamp: 1.0))
+            let press = machine.handle(.flagsChanged(keyCode: .rightOption, modifiers: [.option], timestamp: 1.05))
+            _ = machine.handle(.keyUp(keyCode: held, modifiers: [.option], timestamp: 1.10))
+            let release = machine.handle(.flagsChanged(keyCode: .rightOption, modifiers: [], timestamp: 1.15))
+
+            XCTAssertEqual(press, .passThrough)
+            XCTAssertEqual(release, .passThrough)
+            XCTAssertEqual(machine.isCandidateModeActive, isActive)
+
+            // 通常キーを離した後の単押しは再び発火する。
+            _ = machine.handle(.flagsChanged(keyCode: .rightOption, modifiers: [.option], timestamp: 2.0))
+            let next = machine.handle(.flagsChanged(keyCode: .rightOption, modifiers: [], timestamp: 2.1))
+            XCTAssertEqual(next.actions, [isActive ? .closeCandidates(.hotkey) : .toggleOpenRequested])
+        }
+    }
+
+    func testTapDisabledEventsForgetHeldKeysSoHotkeyRecovers() {
+        for event in [InputEvent.tapDisabledByTimeout, .tapDisabledByUserInput] {
+            var machine = InputControlStateMachine()
+            _ = machine.handle(.keyDown(keyCode: .space, modifiers: [], timestamp: 1.0))
+            _ = machine.handle(event)
+
+            _ = machine.handle(.flagsChanged(keyCode: .rightOption, modifiers: [.option], timestamp: 2.0))
+            let release = machine.handle(.flagsChanged(keyCode: .rightOption, modifiers: [], timestamp: 2.1))
+            XCTAssertEqual(release.actions, [.toggleOpenRequested])
+        }
+    }
+
+    func testAutoRepeatOfKeyHeldBeforeActivationDoesNotSelectCandidate() {
+        var machine = InputControlStateMachine()
+        _ = machine.handle(.keyDown(keyCode: .ansiF, modifiers: [], timestamp: 1.0))
+        machine.activateCandidateMode(bindings: pageOneBindings)
+
+        let repeated = machine.handle(.keyDown(keyCode: .ansiF, modifiers: [], isAutoRepeat: true, timestamp: 1.5))
+        XCTAssertEqual(repeated, .passThrough)
+        XCTAssertTrue(machine.isCandidateModeActive)
+        XCTAssertEqual(machine.handle(.keyUp(keyCode: .ansiF, modifiers: [], timestamp: 1.6)), .passThrough)
+
+        let fresh = machine.handle(.keyDown(keyCode: .ansiF, modifiers: [], timestamp: 2.0))
+        XCTAssertEqual(fresh.disposition, .consume)
+        XCTAssertFalse(machine.isCandidateModeActive)
+    }
+
     func testReservedKeysInBindingsAreIgnored() {
         var machine = InputControlStateMachine()
         machine.activateCandidateMode(bindings: [
