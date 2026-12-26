@@ -279,7 +279,8 @@ public struct AXUIElementTreeProvider: AccessibilityTreeProviding {
                 descriptors.append(AXWindowDescriptor(
                     index: index,
                     frame: attrs.frame,
-                    title: attrs.title
+                    title: attrs.title,
+                    subrole: attrs.subrole
                 ))
             }
             // 探索対象外（遮蔽・範囲外）のウィンドウも対応付けに含め、
@@ -355,12 +356,15 @@ struct AXWindowDescriptor: Equatable, Sendable {
     let index: Int
     let frame: QuartzRect?
     let title: String?
+    var subrole: String? = nil
 }
 
 /// 同一 PID の `AXWindow` 群と `CGWindowList` の `WindowInfo` 群を、
 /// 位置・サイズ・タイトルの一致度で対応付ける純粋ロジック。
 enum AXWindowMatcher {
     static let exactFrameTolerance: Double = 4.0
+    /// 通常ウィンドウを矩形のずれ込みで対応付ける際に必要な重なりの下限。
+    static let standardWindowMinimumIoU: Double = 0.9
 
     static func match(
         axWindows: [AXWindowDescriptor],
@@ -398,8 +402,11 @@ enum AXWindowMatcher {
             }
         }
 
-        // 2. 厳密一致しなかった残りの AXWindow（シート・ポップオーバー等）は
-        //    検索範囲と交差する場合のみ最も重なりが大きい CGWindow へ割り当てる。
+        // 2. 厳密一致しなかった残りの AXWindow は、検索範囲と交差する場合のみ重なりで割り当てる。
+        //    シート・ポップオーバー等は最も重なりが大きい CGWindow へ追加する。
+        //    通常ウィンドウは別の通常ウィンドウが割り当て済みの CGWindow へは追加せず、
+        //    矩形が少しずれた未割当の CGWindow にのみ対応付ける。
+        var occupiedWindowIDs = Set(mapping.keys)
         for ax in axWindows where !claimedAXIndices.contains(ax.index) {
             guard let axFrame = ax.frame, !axFrame.isEmpty, axFrame.intersects(searchBounds) else {
                 continue
@@ -410,14 +417,20 @@ enum AXWindowMatcher {
             }
             var bestWindowID: UInt32?
             var bestIoU = 0.0
+            let isStandardWindow = ax.subrole == kAXStandardWindowSubrole
             for cgWindow in cgWindows {
+                if isStandardWindow, occupiedWindowIDs.contains(cgWindow.windowID) { continue }
                 let iou = axFrame.intersectionOverUnion(with: cgWindow.bounds)
                 if iou > bestIoU {
                     bestIoU = iou
                     bestWindowID = cgWindow.windowID
                 }
             }
-            if let bestWindowID, bestIoU > 0.1 {
+            let minimumIoU = isStandardWindow ? Self.standardWindowMinimumIoU : 0.1
+            if let bestWindowID, bestIoU > minimumIoU {
+                if isStandardWindow {
+                    occupiedWindowIDs.insert(bestWindowID)
+                }
                 claimedAXIndices.insert(ax.index)
                 mapping[bestWindowID, default: []].append(ax.index)
             }

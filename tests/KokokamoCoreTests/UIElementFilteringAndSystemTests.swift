@@ -257,6 +257,23 @@ final class UIElementFilteringAndSystemTests: XCTestCase {
         XCTAssertEqual(frontOnly, [1: [0]])
     }
 
+    func testAXWindowMatcherDoesNotReassignShiftedStandardWindowToFront() {
+        let bounds = QuartzRect(x: 0, y: 0, width: 800, height: 600)
+        let front = WindowInfo(windowID: 1, ownerPID: 10, title: "Front", bounds: bounds)
+        let back = WindowInfo(windowID: 2, ownerPID: 10, title: "Back", bounds: bounds)
+        let shifted = QuartzRect(x: 5, y: 0, width: 800, height: 600)
+        let axWindows = [
+            AXWindowDescriptor(index: 0, frame: bounds, title: "Front", subrole: "AXStandardWindow"),
+            AXWindowDescriptor(index: 1, frame: shifted, title: "Back", subrole: "AXStandardWindow"),
+        ]
+
+        let both = AXWindowMatcher.match(axWindows: axWindows, to: [front, back], searchBounds: bounds)
+        XCTAssertEqual(both, [1: [0], 2: [1]])
+
+        let frontOnly = AXWindowMatcher.match(axWindows: axWindows, to: [front], searchBounds: bounds)
+        XCTAssertEqual(frontOnly, [1: [0]])
+    }
+
     // MARK: - UIElementDeduplicator
 
     func testDeduplicatorPrefersFrontmostZOrderEvenWhenBackElementIsDiscoveredFirst() {
