@@ -56,6 +56,12 @@ public final class InputControlEngine: @unchecked Sendable {
         return stateMachine.isCandidateModeActive
     }
 
+    public var isSearchPending: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stateMachine.isSearchPending
+    }
+
     public var isRunning: Bool {
         eventTap.isRunning
     }
@@ -117,6 +123,20 @@ public final class InputControlEngine: @unchecked Sendable {
         if let closeAction {
             handler?(closeAction)
         }
+    }
+
+    /// 候補検索の開始を記録し、検索中のキャンセル操作を `onAction` へ通知できるようにする。
+    public func beginPendingSearch() {
+        lock.lock()
+        stateMachine.beginPendingSearch()
+        lock.unlock()
+    }
+
+    /// 候補検索の待機状態を、通知せずに解除する。
+    public func endPendingSearch() {
+        lock.lock()
+        stateMachine.endPendingSearch()
+        lock.unlock()
     }
 
     /// 候補表示モードを有効化し、現在ページに表示中のラベルキー割り当てを登録する。

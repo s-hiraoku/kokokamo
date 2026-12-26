@@ -216,6 +216,7 @@ public final class CandidateSelectionCoordinator {
             excludedOwnerPIDs: configuration.excludedOwnerPIDs
         )
 
+        inputEngine.beginPendingSearch()
         setSessionState(.searching(snapshot: snapshot))
 
         searchTask = Task { @MainActor [weak self] in
@@ -223,6 +224,12 @@ public final class CandidateSelectionCoordinator {
             let result = await self.searchEngine.search(request)
             guard !Task.isCancelled, self.sessionToken == token else { return }
             self.searchTask = nil
+            // 取消通知が届く前に検索が完了した場合も、結果は表示しない。
+            guard self.inputEngine.isSearchPending else {
+                self.resetInternalState()
+                self.setSessionState(.idle)
+                return
+            }
             self.completeCandidateSearch(
                 result: result,
                 snapshot: snapshot,
@@ -372,6 +379,7 @@ public final class CandidateSelectionCoordinator {
 
     private func resetInternalState() {
         cancelSearchTask()
+        inputEngine.endPendingSearch()
         cancelFeedbackTimer()
         sessionToken &+= 1
         paginator = nil

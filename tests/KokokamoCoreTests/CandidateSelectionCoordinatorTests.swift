@@ -709,6 +709,75 @@ final class CandidateSelectionCoordinatorTests: XCTestCase {
         coordinator.stop()
     }
 
+    func testCancelInputsWhileSearchingNeverPresentStaleCandidates() async throws {
+        let tapManager = MockEventTapManager()
+        let appObserver = MockFrontmostAppObserver()
+        let inputEngine = InputControlEngine(eventTap: tapManager, frontmostAppObserver: appObserver)
+        let overlay = ObservingOverlayPresenter(timeline: EventTimeline())
+
+        let window = WindowInfo(windowID: 1, ownerPID: 100, bounds: QuartzRect(x: 0, y: 0, width: 800, height: 600))
+        let button = StaticAXNode(role: "AXButton", title: "Slow", frame: QuartzRect(x: 380, y: 280, width: 60, height: 28))
+        let searchEngine = UIElementSearchEngine(
+            windowListProvider: StaticWindowListProvider(windows: [window]),
+            accessibilityProvider: StaticAccessibilityProvider(
+                rootsByWindowID: [1: [StaticAXNode(role: "AXWindow", frame: window.bounds, children: [button])]],
+                delayNanoseconds: 60_000_000
+            )
+        )
+        let coordinator = CandidateSelectionCoordinator(
+            inputEngine: inputEngine,
+            searchEngine: searchEngine,
+            displayProvider: MockDisplayProvider(displays: [mainDisplay]),
+            overlayPresenter: overlay,
+            clickExecutor: RecordingClickExecutor(timeline: EventTimeline()),
+            gazeSnapshotProvider: {
+                .available(GazeSnapshot(point: QuartzPoint(x: 400, y: 300), timestamp: 1.0, modelMode: .headAndPupil))
+            }
+        )
+        try coordinator.start()
+
+        let cancellations: [(String, @MainActor () -> Void)] = [
+            ("escape", {
+                XCTAssertEqual(tapManager.emit(.keyDown(keyCode: .escape, modifiers: [], timestamp: 0)), .consume)
+                XCTAssertEqual(tapManager.emit(.keyUp(keyCode: .escape, modifiers: [], timestamp: 0)), .consume)
+            }),
+            ("typing", {
+                XCTAssertEqual(tapManager.emit(.keyDown(keyCode: .ansiF, modifiers: [], timestamp: 0)), .passThrough)
+                XCTAssertEqual(tapManager.emit(.keyUp(keyCode: .ansiF, modifiers: [], timestamp: 0)), .passThrough)
+            }),
+            ("click", {
+                XCTAssertEqual(tapManager.emit(.mouseInteraction(kind: .leftDown, timestamp: 0)), .passThrough)
+            }),
+            ("scroll", {
+                XCTAssertEqual(tapManager.emit(.mouseInteraction(kind: .scrollWheel, timestamp: 0)), .passThrough)
+            }),
+            ("app switch", { appObserver.simulateSwitch() }),
+            ("tap revoked", { _ = tapManager.emit(.tapDisabledByUserInput) }),
+            ("engine stop", { inputEngine.stop() }),
+        ]
+
+        var time: TimeInterval = 1.0
+        for (name, cancel) in cancellations {
+            tapManager.emitRightOptionTap(at: time)
+            time += 1.0
+            guard case .searching = coordinator.sessionState else {
+                XCTFail("\(name): expected .searching")
+                return
+            }
+
+            cancel()
+            XCTAssertEqual(coordinator.sessionState, .idle, name)
+            XCTAssertFalse(inputEngine.isSearchPending, name)
+
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            XCTAssertEqual(coordinator.sessionState, .idle, name)
+            XCTAssertFalse(overlay.isPresented, name)
+            XCTAssertFalse(inputEngine.isCandidateModeActive, name)
+        }
+
+        coordinator.stop()
+    }
+
     // MARK: - GazePrototypeController Integration
 
     private final class MockCameraDiscovery: CameraDiscovering, @unchecked Sendable {
