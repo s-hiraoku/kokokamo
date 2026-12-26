@@ -264,12 +264,17 @@ public final class ValidationSessionCoordinator {
             return
         }
 
-        let samples = collectionResult.collectedSamples
-        guard !samples.isEmpty else {
-            notifyCompletion(.failed(.insufficientSamples(required: 1, actual: 0)))
+        if let shortage = GazeValidationEvaluator.sampleShortage(
+            collection: collectionResult,
+            displays: displays
+        ) {
+            notifyCompletion(
+                .failed(.insufficientSamples(required: shortage.required, actual: shortage.actual))
+            )
             return
         }
 
+        let samples = collectionResult.collectedSamples
         let measuredAt = dateProvider()
         guard let report = GazeValidationEvaluator.evaluate(
             samples: samples,
@@ -283,6 +288,30 @@ public final class ValidationSessionCoordinator {
             measuredAt: measuredAt
         ) else {
             notifyCompletion(.failed(.evaluationFailed))
+            return
+        }
+
+        if report.headOnly.evaluation.failureReasons.contains(.insufficientValidationSamples)
+            || (report.headAndPupil?.evaluation.failureReasons.contains(.insufficientValidationSamples) ?? false) {
+            let required = GazeValidationEvaluator.minimumRequiredSampleCount(
+                totalValidationPointCount: collectionResult.totalTargetCount
+            )
+            let evaluatedCount = min(
+                report.headOnly.metrics.sampleCount,
+                report.headAndPupil?.metrics.sampleCount ?? report.headOnly.metrics.sampleCount
+            )
+            if evaluatedCount < required {
+                notifyCompletion(.failed(.insufficientSamples(required: required, actual: evaluatedCount)))
+            } else {
+                notifyCompletion(
+                    .failed(
+                        .insufficientSamples(
+                            required: GazeValidationEvaluator.minimumSamplesPerDisplay,
+                            actual: 0
+                        )
+                    )
+                )
+            }
             return
         }
 

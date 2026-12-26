@@ -67,13 +67,28 @@ public struct PrototypeStatusSnapshot: Equatable, Sendable {
         }
     }
 
+    /// 現在実際に推論に使われる推定モード。
+    private var effectiveModelMode: GazeModelMode {
+        switch selectedModelMode {
+        case .headAndPupil:
+            if canSelectHeadAndPupil { return .headAndPupil }
+            if canSelectHeadOnly { return .headOnly }
+            return .headAndPupil
+        case .headOnly:
+            if canSelectHeadOnly { return .headOnly }
+            if canSelectHeadAndPupil { return .headAndPupil }
+            return .headOnly
+        }
+    }
+
     /// メニューバー上のキャリブレーション・検証状態文字列。
     public var modelStatusTitle: String {
         guard let record = activeRecord else {
             return "キャリブレーション: 未実施"
         }
-        let modeText = selectedModelMode == .headAndPupil ? "瞳補正あり" : "頭のみ"
-        if let metrics = record.metadata.validationMetrics {
+        let mode = effectiveModelMode
+        let modeText = mode == .headAndPupil ? "瞳補正あり" : "頭のみ"
+        if let metrics = record.metadata.validationMetrics(for: mode) {
             let medianText = String(format: "%.0fpt", metrics.medianError)
             let p90Text = String(format: "%.0fpt", metrics.p90Error)
             return "キャリブレーション済み（\(modeText) / 中央値 \(medianText)・p90 \(p90Text)）"
@@ -492,7 +507,7 @@ public final class GazePrototypeController {
             let radius = GazeOverlayLayout.guideRadius(
                 for: output.smoothedPoint,
                 in: currentDisplays,
-                validationErrorMargin: activeRecord?.metadata.recommendedSearchErrorMargin
+                validationErrorMargin: activeRecord?.metadata.recommendedSearchErrorMargin(for: effectiveMode)
             )
             gazeOverlay.render(
                 state: .tracking(
@@ -768,7 +783,7 @@ public final class GazePrototypeController {
             let radius = GazeOverlayLayout.guideRadius(
                 for: point,
                 in: currentDisplays,
-                validationErrorMargin: activeRecord?.metadata.recommendedSearchErrorMargin
+                validationErrorMargin: activeRecord?.metadata.recommendedSearchErrorMargin(for: activeModel.mode)
             )
             gazeOverlay.render(
                 state: .tracking(point: point, guideRadius: radius, mode: activeModel.mode)
