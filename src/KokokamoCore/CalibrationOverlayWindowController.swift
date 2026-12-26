@@ -12,6 +12,12 @@ public protocol CalibrationOverlayPresenting: AnyObject {
     func dismiss()
 }
 
+/// 全画面注視点オーバーレイの用途（キャリブレーション / 検証点ズレ測定）。
+public enum CalibrationOverlayPurpose: String, Hashable, Sendable {
+    case calibration
+    case validation
+}
+
 /// オーバーレイ描画の座標変換・HUD 配置を計算する純粋ロジック。
 public enum CalibrationOverlayLayout {
     /// 仮想キーコード（物理キー基準、IME 非依存）。
@@ -35,8 +41,30 @@ public enum CalibrationOverlayLayout {
     }
 
     /// 進捗テキスト（何画面目の何点目か）を生成する。
-    public static func progressTitle(for target: CalibrationTargetPoint) -> String {
-        "画面 \(target.displayNumber) / \(target.displayCount) ・ 点 \(target.pointNumberInDisplay) / \(target.pointsPerDisplay)"
+    public static func progressTitle(
+        for target: CalibrationTargetPoint,
+        purpose: CalibrationOverlayPurpose = .calibration
+    ) -> String {
+        let base = "画面 \(target.displayNumber) / \(target.displayCount) ・ 点 \(target.pointNumberInDisplay) / \(target.pointsPerDisplay)"
+        switch purpose {
+        case .calibration:
+            return base
+        case .validation:
+            return "ズレ測定 ・ \(base)"
+        }
+    }
+
+    /// 非対象ディスプレイに表示する案内文言を生成する。
+    public static func inactiveDisplayMessage(
+        for target: CalibrationTargetPoint,
+        purpose: CalibrationOverlayPurpose = .calibration
+    ) -> String {
+        switch purpose {
+        case .calibration:
+            return "画面 \(target.displayNumber) / \(target.displayCount) でキャリブレーション中（Esc でキャンセル）"
+        case .validation:
+            return "画面 \(target.displayNumber) / \(target.displayCount) で検証点ズレ測定中（Esc でキャンセル）"
+        }
     }
 
     /// 収集フェーズに対応するガイド文言を生成する。
@@ -70,6 +98,7 @@ public enum CalibrationOverlayLayout {
 /// マルチディスプレイ全画面を覆う AppKit オーバーレイウィンドウ管理コントローラ。
 @MainActor
 public final class CalibrationOverlayWindowController: CalibrationOverlayPresenting {
+    public let purpose: CalibrationOverlayPurpose
     public var onManualConfirm: (() -> Void)?
     public var onCancel: (() -> Void)?
 
@@ -79,7 +108,9 @@ public final class CalibrationOverlayWindowController: CalibrationOverlayPresent
     private var windowsByDisplayUUID: [String: CalibrationOverlayWindow] = [:]
     private var localKeyMonitor: Any?
 
-    public init() {}
+    public init(purpose: CalibrationOverlayPurpose = .calibration) {
+        self.purpose = purpose
+    }
 
     public func present(displays: [DisplayInfo]) {
         dismiss()
@@ -109,7 +140,8 @@ public final class CalibrationOverlayWindowController: CalibrationOverlayPresent
 
             let view = CalibrationOverlayView(
                 frame: NSRect(origin: .zero, size: frame.size),
-                display: display
+                display: display,
+                purpose: purpose
             )
             window.contentView = view
             window.setFrame(frame, display: true)
@@ -242,10 +274,12 @@ private final class CalibrationOverlayWindow: NSWindow {
 /// 1 台のディスプレイに対する半透明暗転オーバーレイと注視点・進捗インジケータを描画するビュー。
 private final class CalibrationOverlayView: NSView {
     private let display: DisplayInfo
+    private let purpose: CalibrationOverlayPurpose
     private var sessionState: CalibrationSessionState = .idle
 
-    init(frame frameRect: NSRect, display: DisplayInfo) {
+    init(frame frameRect: NSRect, display: DisplayInfo, purpose: CalibrationOverlayPurpose) {
         self.display = display
+        self.purpose = purpose
         super.init(frame: frameRect)
         wantsLayer = true
     }
@@ -392,7 +426,7 @@ private final class CalibrationOverlayView: NSView {
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .center
 
-        let title = CalibrationOverlayLayout.progressTitle(for: target)
+        let title = CalibrationOverlayLayout.progressTitle(for: target, purpose: purpose)
         let titleAttributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 16, weight: .semibold),
             .foregroundColor: NSColor.white,
@@ -450,7 +484,7 @@ private final class CalibrationOverlayView: NSView {
     private func drawInactiveDisplayNotice(target: CalibrationTargetPoint) {
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .center
-        let text = "画面 \(target.displayNumber) / \(target.displayCount) でキャリブレーション中（Esc でキャンセル）"
+        let text = CalibrationOverlayLayout.inactiveDisplayMessage(for: target, purpose: purpose)
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 15, weight: .medium),
             .foregroundColor: NSColor.white.withAlphaComponent(0.62),

@@ -20,41 +20,67 @@ enum KokokamoApp {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
-    private var statusMenuItem: NSMenuItem?
+    private var cameraStatusMenuItem: NSMenuItem?
+    private var modelStatusMenuItem: NSMenuItem?
+    private var detailStatusMenuItem: NSMenuItem?
+    private var pauseResumeMenuItem: NSMenuItem?
     private var calibrateMenuItem: NSMenuItem?
+    private var validateMenuItem: NSMenuItem?
+    private var showReportMenuItem: NSMenuItem?
+    private var exportJSONMenuItem: NSMenuItem?
+    private var exportCSVMenuItem: NSMenuItem?
+    private var overlayToggleMenuItem: NSMenuItem?
+    private var headOnlyModeMenuItem: NSMenuItem?
+    private var headAndPupilModeMenuItem: NSMenuItem?
 
     private let calibrationStore = JSONCalibrationStore.makeDefault()
-    private lazy var capturePipeline = FaceCapturePipeline.makeSystemDefault()
-    private lazy var calibrationCoordinator = CalibrationSessionCoordinator.makeSystemDefault(
-        store: calibrationStore
+    private lazy var prototypeController = GazePrototypeController.makeSystemDefault(
+        store: calibrationStore,
+        autoValidateAfterCalibration: true
     )
-    private var pendingCalibrationStart = false
+    private let reportWindowController = ValidationReportWindowController()
+    private var screenParametersObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        configurePipelineAndCalibration()
         setupStatusMenu()
+        configureController()
+        observeDisplayChanges()
+
+        Task { [weak self] in
+            await self?.prototypeController.startWithPermissionRequest()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        pendingCalibrationStart = false
-        if calibrationCoordinator.isRunning {
-            calibrationCoordinator.cancel()
+        if let screenParametersObserver {
+            NotificationCenter.default.removeObserver(screenParametersObserver)
+            self.screenParametersObserver = nil
         }
-        capturePipeline.stop()
+        prototypeController.stop()
     }
 
-    private func configurePipelineAndCalibration() {
-        capturePipeline.onTrackingStateChange = { [weak self] trackingState in
-            guard let self, self.calibrationCoordinator.isRunning else { return }
-            self.calibrationCoordinator.ingest(trackingState: trackingState)
+    private func configureController() {
+        prototypeController.onSnapshotChange = { [weak self] snapshot in
+            self?.applySnapshot(snapshot)
         }
-
-        capturePipeline.onPipelineStateChange = { [weak self] pipelineState in
-            self?.handlePipelineStateChange(pipelineState)
+        prototypeController.onValidationReport = { [weak self] report in
+            self?.reportWindowController.show(report: report)
         }
+        reportWindowController.onRequestRecalibration = { [weak self] in
+            self?.prototypeController.startCalibration()
+        }
+        applySnapshot(prototypeController.snapshot)
+    }
 
-        calibrationCoordinator.onCompletion = { [weak self] outcome in
-            self?.handleCalibrationCompletion(outcome)
+    private func observeDisplayChanges() {
+        screenParametersObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.prototypeController.handleDisplayConfigurationChanged()
+            }
         }
     }
 
@@ -63,22 +89,109 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.button?.title = "ここかも"
 
         let menu = NSMenu()
+        menu.autoenablesItems = false
 
-        let status = NSMenuItem(title: "状態: 待機中", action: nil, keyEquivalent: "")
-        status.isEnabled = false
-        menu.addItem(status)
-        statusMenuItem = status
+        let cameraStatus = NSMenuItem(title: "カメラ: 待機中", action: nil, keyEquivalent: "")
+        cameraStatus.isEnabled = false
+        menu.addItem(cameraStatus)
+        cameraStatusMenuItem = cameraStatus
+
+        let modelStatus = NSMenuItem(title: "キャリブレーション: 未実施", action: nil, keyEquivalent: "")
+        modelStatus.isEnabled = false
+        menu.addItem(modelStatus)
+        modelStatusMenuItem = modelStatus
+
+        let detailStatus = NSMenuItem(title: "状態: 待機中", action: nil, keyEquivalent: "")
+        detailStatus.isEnabled = false
+        menu.addItem(detailStatus)
+        detailStatusMenuItem = detailStatus
+
+        menu.addItem(.separator())
+
+        let pauseResume = NSMenuItem(
+            title: "カメラを一時停止",
+            action: #selector(togglePause),
+            keyEquivalent: "p"
+        )
+        pauseResume.target = self
+        menu.addItem(pauseResume)
+        pauseResumeMenuItem = pauseResume
 
         menu.addItem(.separator())
 
         let calibrate = NSMenuItem(
-            title: "9点キャリブレーションを開始",
+            title: "合わせ直し（9点キャリブレーション）",
             action: #selector(toggleCalibration),
-            keyEquivalent: ""
+            keyEquivalent: "c"
         )
         calibrate.target = self
         menu.addItem(calibrate)
         calibrateMenuItem = calibrate
+
+        let validate = NSMenuItem(
+            title: "ズレ測定を実行",
+            action: #selector(toggleValidation),
+            keyEquivalent: "v"
+        )
+        validate.target = self
+        menu.addItem(validate)
+        validateMenuItem = validate
+
+        let showReport = NSMenuItem(
+            title: "測定レポートを表示",
+            action: #selector(showLastReport),
+            keyEquivalent: ""
+        )
+        showReport.target = self
+        menu.addItem(showReport)
+        showReportMenuItem = showReport
+
+        let exportJSON = NSMenuItem(
+            title: "測定結果を JSON で書き出す…",
+            action: #selector(exportLastReportJSON),
+            keyEquivalent: ""
+        )
+        exportJSON.target = self
+        menu.addItem(exportJSON)
+        exportJSONMenuItem = exportJSON
+
+        let exportCSV = NSMenuItem(
+            title: "測定結果を CSV で書き出す…",
+            action: #selector(exportLastReportCSV),
+            keyEquivalent: ""
+        )
+        exportCSV.target = self
+        menu.addItem(exportCSV)
+        exportCSVMenuItem = exportCSV
+
+        menu.addItem(.separator())
+
+        let overlayToggle = NSMenuItem(
+            title: "オーバーレイ表示",
+            action: #selector(toggleOverlay),
+            keyEquivalent: "o"
+        )
+        overlayToggle.target = self
+        menu.addItem(overlayToggle)
+        overlayToggleMenuItem = overlayToggle
+
+        let headAndPupil = NSMenuItem(
+            title: "表示モード: 瞳補正あり",
+            action: #selector(selectHeadAndPupilMode),
+            keyEquivalent: ""
+        )
+        headAndPupil.target = self
+        menu.addItem(headAndPupil)
+        headAndPupilModeMenuItem = headAndPupil
+
+        let headOnly = NSMenuItem(
+            title: "表示モード: 頭のみ",
+            action: #selector(selectHeadOnlyMode),
+            keyEquivalent: ""
+        )
+        headOnly.target = self
+        menu.addItem(headOnly)
+        headOnlyModeMenuItem = headOnly
 
         menu.addItem(.separator())
 
@@ -94,100 +207,93 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = item
     }
 
+    private func applySnapshot(_ snapshot: PrototypeStatusSnapshot) {
+        updateStatusBarButton(for: snapshot)
+
+        cameraStatusMenuItem?.title = snapshot.cameraStatusTitle
+        modelStatusMenuItem?.title = snapshot.modelStatusTitle
+        detailStatusMenuItem?.title = "状態: \(snapshot.statusMessage)"
+
+        pauseResumeMenuItem?.title = snapshot.pauseResumeTitle
+        pauseResumeMenuItem?.isEnabled = snapshot.activity == .idle
+
+        calibrateMenuItem?.title = snapshot.activity == .calibrating
+            ? "キャリブレーションをキャンセル"
+            : "合わせ直し（9点キャリブレーション）"
+        calibrateMenuItem?.isEnabled = snapshot.activity != .validating
+
+        validateMenuItem?.title = snapshot.activity == .validating
+            ? "ズレ測定をキャンセル"
+            : "ズレ測定を実行"
+        validateMenuItem?.isEnabled = snapshot.activity == .validating
+            || (snapshot.activity == .idle && snapshot.canStartValidation)
+
+        let hasReport = snapshot.lastValidationReport != nil
+        showReportMenuItem?.isEnabled = hasReport
+        exportJSONMenuItem?.isEnabled = hasReport
+        exportCSVMenuItem?.isEnabled = hasReport
+
+        overlayToggleMenuItem?.state = snapshot.isOverlayEnabled ? .on : .off
+        headAndPupilModeMenuItem?.state = snapshot.selectedModelMode == .headAndPupil ? .on : .off
+        headOnlyModeMenuItem?.state = snapshot.selectedModelMode == .headOnly ? .on : .off
+        headAndPupilModeMenuItem?.isEnabled = !snapshot.isCalibrated || snapshot.canSelectHeadAndPupil
+        headOnlyModeMenuItem?.isEnabled = !snapshot.isCalibrated || snapshot.canSelectHeadOnly
+    }
+
+    private func updateStatusBarButton(for snapshot: PrototypeStatusSnapshot) {
+        guard let button = statusItem?.button else { return }
+        switch snapshot.pipelineState {
+        case .running:
+            button.title = snapshot.isOverlayEnabled ? "● ここかも" : "○ ここかも"
+            button.toolTip = snapshot.cameraStatusTitle
+        case .pausedByUser:
+            button.title = "⏸ ここかも"
+            button.toolTip = snapshot.cameraStatusTitle
+        case .suspended, .stopped:
+            button.title = "ここかも"
+            button.toolTip = snapshot.cameraStatusTitle
+        case .unauthorized, .noCamera, .failed:
+            button.title = "⚠ ここかも"
+            button.toolTip = snapshot.cameraStatusTitle
+        }
+    }
+
+    @objc private func togglePause() {
+        prototypeController.togglePause()
+    }
+
     @objc private func toggleCalibration() {
-        if calibrationCoordinator.isRunning {
-            calibrationCoordinator.cancel()
-            return
-        }
-
-        if let camera = capturePipeline.pipelineState.activeCamera {
-            beginCalibration(with: camera)
-            return
-        }
-
-        pendingCalibrationStart = true
-        updateStatus("カメラを起動中…")
-        if capturePipeline.pipelineState == .pausedByUser {
-            capturePipeline.resume()
-            return
-        }
-        Task { [weak self] in
-            await self?.capturePipeline.startWithPermissionRequest()
-        }
+        prototypeController.toggleCalibration()
     }
 
-    private func beginCalibration(with camera: CameraDeviceInfo) {
-        pendingCalibrationStart = false
-        calibrateMenuItem?.title = "キャリブレーションをキャンセル"
-        updateStatus("キャリブレーション中（\(camera.localizedName)）")
-        calibrationCoordinator.start(cameraID: camera.id)
+    @objc private func toggleValidation() {
+        prototypeController.toggleValidation()
     }
 
-    private func handlePipelineStateChange(_ state: CapturePipelineState) {
-        if pendingCalibrationStart {
-            switch state {
-            case .running(let camera):
-                beginCalibration(with: camera)
-            case .unauthorized:
-                abortPendingCalibration("カメラ権限が許可されていません")
-            case .noCamera:
-                abortPendingCalibration("利用可能なカメラが見つかりません")
-            case .failed(let message):
-                abortPendingCalibration("カメラ起動エラー: \(message)")
-            case .pausedByUser:
-                capturePipeline.resume()
-            case .suspended:
-                abortPendingCalibration("スリープまたは画面ロック中のため開始できません")
-            case .stopped:
-                break
-            }
-            return
-        }
-
-        if calibrationCoordinator.isRunning {
-            calibrationCoordinator.handle(pipelineState: state)
-            if !calibrationCoordinator.isRunning {
-                updateStatus("カメラが停止または切り替わったため中止しました")
-            }
-        }
+    @objc private func showLastReport() {
+        guard let report = prototypeController.lastValidationReport else { return }
+        reportWindowController.show(report: report)
     }
 
-    /// 開始待ちを取り消す。後からカメラが勝手に起動しないようパイプラインも止める。
-    private func abortPendingCalibration(_ message: String) {
-        pendingCalibrationStart = false
-        capturePipeline.stop()
-        updateStatus(message)
+    @objc private func exportLastReportJSON() {
+        guard let report = prototypeController.lastValidationReport else { return }
+        reportWindowController.exportJSON(report: report)
     }
 
-    private func handleCalibrationCompletion(_ outcome: CalibrationSessionOutcome) {
-        calibrateMenuItem?.title = "9点キャリブレーションを開始"
-        // このアプリでカメラを使うのはキャリブレーション中だけなので、終了したら止める。
-        capturePipeline.stop()
-
-        switch outcome {
-        case .completed(let result):
-            let collected = result.collection.collectedCount
-            let total = result.collection.totalTargetCount
-            updateStatus("キャリブレーション完了（\(collected)/\(total)点・モデル保存済み）")
-        case .cancelled:
-            updateStatus("キャリブレーションをキャンセルしました")
-        case .failed(let error):
-            switch error {
-            case .noDisplays:
-                updateStatus("失敗: 有効なディスプレイが見つかりません")
-            case .displayQueryFailed(let detail):
-                updateStatus("失敗: ディスプレイ取得エラー（\(detail)）")
-            case .insufficientSamples(let required, let actual):
-                updateStatus("失敗: 有効サンプル不足（\(actual)/\(required)点）")
-            case .trainingFailed:
-                updateStatus("失敗: モデルの学習に失敗しました")
-            case .persistenceFailed:
-                updateStatus("失敗: モデルの保存に失敗しました")
-            }
-        }
+    @objc private func exportLastReportCSV() {
+        guard let report = prototypeController.lastValidationReport else { return }
+        reportWindowController.exportCSV(report: report)
     }
 
-    private func updateStatus(_ message: String) {
-        statusMenuItem?.title = "状態: \(message)"
+    @objc private func toggleOverlay() {
+        prototypeController.toggleOverlayEnabled()
+    }
+
+    @objc private func selectHeadAndPupilMode() {
+        prototypeController.setModelMode(.headAndPupil)
+    }
+
+    @objc private func selectHeadOnlyMode() {
+        prototypeController.setModelMode(.headOnly)
     }
 }
