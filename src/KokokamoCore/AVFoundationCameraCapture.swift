@@ -408,7 +408,11 @@ extension AVFoundationCameraSession: AVCaptureVideoDataOutputSampleBufferDelegat
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
-        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        var pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        // 撮影時刻を `ProcessInfo.systemUptime` と同じホスト時計の時間軸へそろえる。
+        if let clock = session.synchronizationClock {
+            pts = CMSyncConvertTime(pts, from: clock, to: CMClockGetHostTimeClock())
+        }
         let rawSeconds = CMTimeGetSeconds(pts)
         let timestamp = (pts.isValid && rawSeconds.isFinite)
             ? rawSeconds

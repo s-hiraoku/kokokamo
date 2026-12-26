@@ -123,6 +123,47 @@ final class CalibrationStoreTests: XCTestCase {
 
         let restoredModel = try loaded.makeModel()
         XCTAssertEqual(restoredModel, model)
+        XCTAssertNil(try loaded.makeHeadOnlyModel())
+    }
+
+    func testSaveAndLoadRoundTripWithCompanionHeadOnlyModelPreservesPrivacy() throws {
+        let store = JSONCalibrationStore(directoryURL: temporaryDirectory)
+        let headAndPupil = try makeSampleModel(mode: .headAndPupil)
+        let headOnly = try makeSampleModel(mode: .headOnly)
+        let key = CalibrationKey(cameraID: builtInCamera, displays: [mainDisplay, externalDisplay])
+
+        let record = CalibrationRecord(
+            key: key,
+            model: headAndPupil,
+            headOnlyModel: headOnly,
+            calibrationPointCount: 18
+        )
+        try store.save(record)
+
+        let lookup = try store.load(for: key)
+        guard case .calibrated(let loaded) = lookup else {
+            XCTFail("Expected calibrated record")
+            return
+        }
+        XCTAssertEqual(try loaded.makeModel(), headAndPupil)
+        XCTAssertEqual(try loaded.makeHeadOnlyModel(), headOnly)
+
+        // 2 モデル同時保存時も生特徴量・画像キーは含まれない
+        let jsonText = try String(contentsOf: store.fileURL, encoding: .utf8)
+        for keyName in ["boundingBox", "leftEye", "rightEye", "aspectRatio", "pupilRelativePosition", "headPose", "image", "pixelBuffer"] {
+            XCTAssertFalse(jsonText.contains("\"\(keyName)\""))
+        }
+
+        // 不正なモード（headAndPupil）を headOnlyModelParameters に入れたレコードは拒否される
+        let invalidRecord = CalibrationRecord(
+            key: key,
+            model: headAndPupil,
+            headOnlyModel: headAndPupil,
+            calibrationPointCount: 18
+        )
+        XCTAssertThrowsError(try store.save(invalidRecord)) { error in
+            XCTAssertEqual(error as? CalibrationStoreError, .invalidModelParameters)
+        }
     }
 
     // MARK: - 構成不一致時のフォールバック
