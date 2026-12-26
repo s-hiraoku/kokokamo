@@ -164,7 +164,7 @@ public struct GazeEvaluationMetrics: Hashable, Codable, Sendable {
     public let p90Error: Double
     /// ユークリッド距離誤差の最大値（ポイント）。
     public let maxError: Double
-    /// マルチディスプレイ構成で正解と同じ画面に推定できた割合（0.0〜1.0）。画面情報なしの場合は nil。
+    /// 推定点が正解と同じ画面の内側に入った割合（0.0〜1.0）。画面外の推定は命中にしない。画面情報なしの場合は nil。
     public let displayHitRate: Double?
 
     public init(
@@ -208,6 +208,9 @@ public struct GazeEstimationModel: Hashable, Sendable {
     private static let pupilFeatureCount = 2
     private static let nonlinearFeatureCount = 3
     private static let defaultPupilFallback = 0.5
+    /// 瞳の相対位置の計測ノイズを考慮した標準化スケールの下限。
+    /// 学習時の分散が小さい場合に、推論時の除算で瞳ノイズが増幅されるのを防ぐ。
+    private static let minimumPupilScale = 0.02
 
     public let parameters: GazeModelParameters
 
@@ -314,18 +317,27 @@ public struct GazeEstimationModel: Hashable, Sendable {
             )
         }
 
+        var minimumScales = [Double](repeating: 0, count: penalties.count)
+        if configuration.mode == .headAndPupil {
+            for j in headFeatureCount..<(headFeatureCount + pupilFeatureCount) {
+                minimumScales[j] = minimumPupilScale
+            }
+        }
+
         let fittedX: RidgeRegression.FittedModel
         let fittedY: RidgeRegression.FittedModel
         do {
             fittedX = try RidgeRegression.fit(
                 features: designMatrix,
                 targets: targetsX,
-                penalties: penalties
+                penalties: penalties,
+                minimumScales: minimumScales
             )
             fittedY = try RidgeRegression.fit(
                 features: designMatrix,
                 targets: targetsY,
-                penalties: penalties
+                penalties: penalties,
+                minimumScales: minimumScales
             )
         } catch {
             throw GazeModelError.numericalInstability
@@ -419,7 +431,7 @@ public struct GazeEstimationModel: Hashable, Sendable {
             if let displays, !displays.isEmpty,
                let targetDisplay = Self.displayContaining(point: item.target, in: displays) {
                 displayChecks += 1
-                let predictedDisplay = Self.nearestDisplay(to: predicted, in: displays)
+                let predictedDisplay = Self.displayContaining(point: predicted, in: displays)
                 if predictedDisplay?.uuid.uppercased() == targetDisplay.uuid.uppercased() {
                     displayHits += 1
                 }
@@ -516,25 +528,5 @@ public struct GazeEstimationModel: Hashable, Sendable {
             return point.x >= f.x && point.x < f.x + f.width
                 && point.y >= f.y && point.y < f.y + f.height
         }
-    }
-
-    private static func nearestDisplay(
-        to point: QuartzPoint,
-        in displays: [DisplayInfo]
-    ) -> DisplayInfo? {
-        if let containing = displayContaining(point: point, in: displays) {
-            return containing
-        }
-        return displays.min { lhs, rhs in
-            distanceSquared(from: point, to: lhs.frame) < distanceSquared(from: point, to: rhs.frame)
-        }
-    }
-
-    private static func distanceSquared(from point: QuartzPoint, to rect: QuartzRect) -> Double {
-        let clampedX = min(max(point.x, rect.x), rect.x + rect.width)
-        let clampedY = min(max(point.y, rect.y), rect.y + rect.height)
-        let dx = point.x - clampedX
-        let dy = point.y - clampedY
-        return dx * dx + dy * dy
     }
 }

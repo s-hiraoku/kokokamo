@@ -26,10 +26,12 @@ enum RidgeRegression {
     ///
     /// - 特徴量は平均 0・標準偏差 1 に標準化してから解く（定数特徴量は 0 固定）。
     /// - 切片（バイアス）には正則化をかけない。
+    /// - `minimumScales`（P）を指定すると、定数でない特徴量の標準偏差をその値以上に切り上げる。
     static func fit(
         features: [[Double]],
         targets: [Double],
-        penalties: [Double]
+        penalties: [Double],
+        minimumScales: [Double]? = nil
     ) throws -> FittedModel {
         let sampleCount = features.count
         guard sampleCount > 0, targets.count == sampleCount else {
@@ -44,6 +46,10 @@ enum RidgeRegression {
             guard penalty.isFinite, penalty > 0 else {
                 throw SolverError.invalidPenaltyValue
             }
+        }
+        let scaleFloors = minimumScales ?? [Double](repeating: 0, count: featureCount)
+        guard scaleFloors.count == featureCount else {
+            throw SolverError.inconsistentFeatureCount
         }
         for row in features {
             guard row.count == featureCount else {
@@ -79,7 +85,7 @@ enum RidgeRegression {
         }
         for j in 0..<featureCount {
             let std = sqrt(scales[j] / n)
-            scales[j] = std >= minimumStandardDeviation ? std : 0
+            scales[j] = std >= minimumStandardDeviation ? max(std, scaleFloors[j]) : 0
         }
 
         // 2. 標準化済み設計行列 Z を構築する。

@@ -285,6 +285,54 @@ final class GazeEstimationModelTests: XCTestCase {
         XCTAssertLessThan(strongPupilNorm, weakPupilNorm * 0.5)
     }
 
+    func testLowVariancePupilTrainingDataDoesNotAmplifyPupilNoise() throws {
+        // 頭は固定で、瞳 X だけがごくわずかに正解 X と相関する学習データ。
+        let levels = [(0.4998, 220.0), (0.5, 720.0), (0.5002, 1220.0)]
+        let train = levels.flatMap { pupilX, targetX -> [GazeCalibrationSample] in
+            let pupil = NormalizedPoint(x: pupilX, y: 0.5)
+            let item = GazeCalibrationSample(
+                sample: makeFaceSample(yaw: 0, pitch: 0, leftPupil: pupil, rightPupil: pupil),
+                target: QuartzPoint(x: targetX, y: 450)
+            )
+            return [item, item, item]
+        }
+        let model = try GazeEstimationModel.train(samples: train)
+
+        let center = NormalizedPoint(x: 0.5, y: 0.5)
+        let noisy = NormalizedPoint(x: 0.95, y: 0.5)
+        let base = try XCTUnwrap(model.predict(
+            from: makeFaceSample(yaw: 0, pitch: 0, leftPupil: center, rightPupil: center)
+        ))
+        let shifted = try XCTUnwrap(model.predict(
+            from: makeFaceSample(yaw: 0, pitch: 0, leftPupil: noisy, rightPupil: noisy)
+        ))
+
+        XCTAssertLessThan(hypot(shifted.x - base.x, shifted.y - base.y), 100.0)
+    }
+
+    func testDisplayHitRateDoesNotCountOffScreenPredictions() throws {
+        let display = DisplayInfo(
+            uuid: "MAIN-DISPLAY",
+            frame: QuartzRect(x: 0, y: 0, width: 1440, height: 900),
+            backingScaleFactor: 2,
+            isMain: true
+        )
+        let (train, _) = makeSingleScreenDataset(pupilNoiseAmplitude: 0.02, seed: 707)
+        let model = try GazeEstimationModel.train(
+            samples: train,
+            configuration: GazeModelConfiguration(mode: .headOnly)
+        )
+
+        let center = QuartzPoint(x: 720, y: 450)
+        let onScreen = GazeCalibrationSample(sample: makeFaceSample(yaw: 0, pitch: 0), target: center)
+        let offScreen = GazeCalibrationSample(sample: makeFaceSample(yaw: 2.0, pitch: 0), target: center)
+        let predicted = try XCTUnwrap(model.predict(from: offScreen.sample))
+        XCTAssertGreaterThan(predicted.x, display.frame.width)
+
+        let metrics = try XCTUnwrap(model.evaluate(samples: [onScreen, offScreen], displays: [display]))
+        XCTAssertEqual(try XCTUnwrap(metrics.displayHitRate), 0.5, accuracy: 1e-12)
+    }
+
     // MARK: - 3. 非線形 2 次項の切り替えとマルチディスプレイ精度
 
     func testNonlinearTermsActivateAutomaticallyForMultiDisplayAndImproveCurvedAccuracy() throws {
