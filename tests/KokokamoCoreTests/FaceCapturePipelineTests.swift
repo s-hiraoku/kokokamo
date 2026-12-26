@@ -31,6 +31,7 @@ private final class MockCameraDiscovery: CameraDiscovering {
 private final class MockCameraAuthorizationChecker: CameraAuthorizationChecking, @unchecked Sendable {
     var status: CameraAuthorizationStatus
     var grantOnRequest: Bool
+    var onRequestAccess: (@Sendable () async -> Void)?
 
     init(status: CameraAuthorizationStatus, grantOnRequest: Bool = true) {
         self.status = status
@@ -42,6 +43,7 @@ private final class MockCameraAuthorizationChecker: CameraAuthorizationChecking,
     }
 
     func requestAccess() async -> Bool {
+        await onRequestAccess?()
         if grantOnRequest {
             status = .authorized
             return true
@@ -374,5 +376,75 @@ final class FaceCapturePipelineTests: XCTestCase {
 
         pipeline.stop()
         XCTAssertEqual(pipeline.pipelineState, .stopped)
+    }
+
+    func testStopDuringPermissionRequestKeepsPipelineStopped() async {
+        let auth = MockCameraAuthorizationChecker(status: .notDetermined)
+        let session = MockCameraSessionController()
+        let pipeline = FaceCapturePipeline(
+            cameraDiscovery: MockCameraDiscovery(cameras: [builtIn]),
+            authorizationChecker: auth,
+            sessionController: session,
+            powerAndLockObserver: MockPowerAndLockObserver()
+        )
+        auth.onRequestAccess = { await MainActor.run { pipeline.stop() } }
+
+        await pipeline.startWithPermissionRequest()
+
+        XCTAssertEqual(pipeline.pipelineState, .stopped)
+        XCTAssertTrue(session.startRecords.isEmpty)
+    }
+
+    func testUnlockWhileStoppedDoesNotLeaveStaleSuspensionOnRestart() async {
+        let session = MockCameraSessionController()
+        let power = MockPowerAndLockObserver()
+        let pipeline = FaceCapturePipeline(
+            cameraDiscovery: MockCameraDiscovery(cameras: [builtIn]),
+            authorizationChecker: MockCameraAuthorizationChecker(status: .authorized),
+            sessionController: session,
+            powerAndLockObserver: power
+        )
+
+        pipeline.start()
+        power.suspend(.screenLocked)
+        await drainMainActor()
+        pipeline.stop()
+
+        // Restarting while still locked must stay suspended
+        pipeline.start()
+        XCTAssertEqual(pipeline.pipelineState, .suspended([.screenLocked]))
+        pipeline.stop()
+
+        power.resume(.screenLocked)
+        await drainMainActor()
+        XCTAssertEqual(pipeline.pipelineState, .stopped)
+
+        pipeline.start()
+        XCTAssertEqual(pipeline.pipelineState, .running(builtIn))
+        XCTAssertTrue(session.isRunning)
+    }
+
+    func testReselectingCameraFromChangeCallbackKeepsStateConsistent() {
+        let session = MockCameraSessionController()
+        let pipeline = FaceCapturePipeline(
+            cameraDiscovery: MockCameraDiscovery(cameras: [builtIn, external]),
+            authorizationChecker: MockCameraAuthorizationChecker(status: .authorized),
+            sessionController: session,
+            powerAndLockObserver: MockPowerAndLockObserver()
+        )
+        pipeline.start()
+
+        let builtInID = builtIn.id
+        var didReselect = false
+        pipeline.onCameraDevicesChange = { [weak pipeline] _ in
+            guard !didReselect else { return }
+            didReselect = true
+            pipeline?.selectCamera(builtInID)
+        }
+        pipeline.selectCamera(external.id)
+
+        XCTAssertEqual(pipeline.selectedCamera, builtIn)
+        XCTAssertEqual(pipeline.pipelineState, .running(builtIn))
+        XCTAssertEqual(session.startRecords.last?.deviceID, builtIn.id)
     }
 }

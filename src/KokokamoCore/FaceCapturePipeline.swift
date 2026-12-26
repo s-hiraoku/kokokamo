@@ -22,7 +22,9 @@ public final class FaceCapturePipeline {
 
     private var lifecycle: CaptureLifecycleStateMachine
     private var trackingStateMachine: FaceTrackingStateMachine
-    private var isObservingSystemEvents = false
+    private var isObservingCameraChanges = false
+    private var isObservingPowerAndLock = false
+    private var startRequestGeneration: UInt64 = 0
     private var sessionRunToken: UInt64 = 0
 
     public init(
@@ -80,23 +82,30 @@ public final class FaceCapturePipeline {
     public func start() {
         startObservingSystemEventsIfNeeded()
         mutateLifecycle {
-            refreshDevicesAndSelection(notifyIfChanged: false)
+            refreshDevicesAndSelection()
             _ = lifecycle.updateAuthorization(authorizationChecker.currentStatus())
             _ = lifecycle.start()
         }
     }
 
     /// カメラ権限が未決定なら許可を求め、その後パイプラインを開始する。
+    /// 許可の応答を待つ間に `stop()` が呼ばれた場合は開始しない。
     public func startWithPermissionRequest() async {
+        let requestGeneration = startRequestGeneration
         if authorizationChecker.currentStatus() == .notDetermined {
             _ = await authorizationChecker.requestAccess()
         }
+        guard requestGeneration == startRequestGeneration else { return }
         start()
     }
 
-    /// パイプラインを完全停止し、監視とカメラセッションを終了する。
+    /// パイプラインを完全停止し、カメラ接続監視とカメラセッションを終了する。
+    ///
+    /// スリープ／画面ロックの監視は継続する。停止中の解除を取りこぼすと、
+    /// 再開時に古い停止理由が残るため。
     public func stop() {
-        stopObservingSystemEvents()
+        startRequestGeneration &+= 1
+        stopObservingCameraChanges()
         mutateLifecycle {
             _ = lifecycle.stop()
         }
@@ -112,7 +121,7 @@ public final class FaceCapturePipeline {
     /// ユーザー一時停止を解除し、稼働条件を満たしていればキャプチャを再開する。
     public func resume() {
         mutateLifecycle {
-            refreshDevicesAndSelection(notifyIfChanged: false)
+            refreshDevicesAndSelection()
             _ = lifecycle.updateAuthorization(authorizationChecker.currentStatus())
             _ = lifecycle.resume()
         }
@@ -127,16 +136,10 @@ public final class FaceCapturePipeline {
         availableCameras = currentDevices
         selectedCamera = selection.selected
 
-        let event = CameraSelector.diff(
-            previous: previousDevices,
-            current: currentDevices,
-            selected: selection.selected
-        )
-        onCameraDevicesChange?(event)
-
         mutateLifecycle {
             _ = lifecycle.updateCamera(selection.selected)
         }
+        notifyCameraDevicesChange(previous: previousDevices)
     }
 
     /// カメラ権限の最新状態を再評価する（システム設定変更後など）。
@@ -147,14 +150,24 @@ public final class FaceCapturePipeline {
     }
 
     private func startObservingSystemEventsIfNeeded() {
-        guard !isObservingSystemEvents else { return }
-        isObservingSystemEvents = true
+        startObservingCameraChangesIfNeeded()
+        startObservingPowerAndLockIfNeeded()
+    }
+
+    private func startObservingCameraChangesIfNeeded() {
+        guard !isObservingCameraChanges else { return }
+        isObservingCameraChanges = true
 
         cameraDiscovery.startObservingChanges { [weak self] devices in
             Task { @MainActor [weak self] in
                 self?.handleCameraDevicesUpdated(devices)
             }
         }
+    }
+
+    private func startObservingPowerAndLockIfNeeded() {
+        guard !isObservingPowerAndLock else { return }
+        isObservingPowerAndLock = true
 
         powerAndLockObserver.startObserving(
             onSuspend: { [weak self] reason in
@@ -170,30 +183,28 @@ public final class FaceCapturePipeline {
         )
     }
 
-    private func stopObservingSystemEvents() {
-        guard isObservingSystemEvents else { return }
-        isObservingSystemEvents = false
+    private func stopObservingCameraChanges() {
+        guard isObservingCameraChanges else { return }
+        isObservingCameraChanges = false
         cameraDiscovery.stopObservingChanges()
-        powerAndLockObserver.stopObserving()
     }
 
-    private func refreshDevicesAndSelection(notifyIfChanged: Bool) {
-        let previousDevices = availableCameras
-        let previousSelected = selectedCamera
+    private func refreshDevicesAndSelection() {
         let currentDevices = cameraDiscovery.availableCameras()
         let selection = CameraSelector.select(from: currentDevices, preferredID: preferredCameraID)
         availableCameras = currentDevices
         selectedCamera = selection.selected
         _ = lifecycle.updateCamera(selection.selected)
+    }
 
-        if notifyIfChanged && (previousDevices != currentDevices || previousSelected != selection.selected) {
-            let event = CameraSelector.diff(
-                previous: previousDevices,
-                current: currentDevices,
-                selected: selection.selected
-            )
-            onCameraDevicesChange?(event)
-        }
+    /// 受信側が `selectCamera` を再入呼び出しできるため、選択とライフサイクルへの反映後に呼ぶ。
+    private func notifyCameraDevicesChange(previous: [CameraDeviceInfo]) {
+        let event = CameraSelector.diff(
+            previous: previous,
+            current: availableCameras,
+            selected: selectedCamera
+        )
+        onCameraDevicesChange?(event)
     }
 
     private func handleCameraDevicesUpdated(_ devices: [CameraDeviceInfo]) {
@@ -202,16 +213,10 @@ public final class FaceCapturePipeline {
         availableCameras = devices
         selectedCamera = selection.selected
 
-        let event = CameraSelector.diff(
-            previous: previousDevices,
-            current: devices,
-            selected: selection.selected
-        )
-        onCameraDevicesChange?(event)
-
         mutateLifecycle {
             _ = lifecycle.updateCamera(selection.selected)
         }
+        notifyCameraDevicesChange(previous: previousDevices)
     }
 
     private func handleSystemSuspend(_ reason: SystemSuspensionReason) {
@@ -221,10 +226,17 @@ public final class FaceCapturePipeline {
     }
 
     private func handleSystemResume(_ reason: SystemSuspensionReason) {
+        let previousDevices = availableCameras
+        let previousSelected = selectedCamera
         mutateLifecycle {
-            refreshDevicesAndSelection(notifyIfChanged: true)
+            if lifecycle.isStarted {
+                refreshDevicesAndSelection()
+            }
             _ = lifecycle.updateAuthorization(authorizationChecker.currentStatus())
             _ = lifecycle.systemDidResume(reason)
+        }
+        if previousDevices != availableCameras || previousSelected != selectedCamera {
+            notifyCameraDevicesChange(previous: previousDevices)
         }
     }
 

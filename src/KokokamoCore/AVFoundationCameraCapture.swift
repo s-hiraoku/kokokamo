@@ -170,6 +170,8 @@ public final class AVFoundationCameraSession: NSObject, CameraSessionControlling
     private var frameRateLimiter = FrameRateLimiter()
     private var frameHandler: (@Sendable ([FaceFeatureSample], TimeInterval) -> Void)?
     private var errorHandler: (@Sendable (String) -> Void)?
+    /// `sessionQueue` 上でのみ読み書きする（`deinit` を除く）。
+    private var runtimeErrorObserver: NSObjectProtocol?
 
     public init(analyzer: any FaceFeatureAnalyzing = VisionFaceFeatureAnalyzer()) {
         self.analyzer = analyzer
@@ -180,6 +182,9 @@ public final class AVFoundationCameraSession: NSObject, CameraSessionControlling
 
     deinit {
         videoOutput.setSampleBufferDelegate(nil, queue: nil)
+        if let runtimeErrorObserver {
+            NotificationCenter.default.removeObserver(runtimeErrorObserver)
+        }
         let session = self.session
         sessionQueue.async {
             if session.isRunning {
@@ -202,14 +207,32 @@ public final class AVFoundationCameraSession: NSObject, CameraSessionControlling
         stateLock.lock()
         generation &+= 1
         let targetGeneration = generation
-        isActive = true
-        frameRateLimiter = FrameRateLimiter(targetFPS: configuration.targetFPS)
-        frameHandler = onFrame
-        errorHandler = onError
+        // 旧カメラの callback が新しい handler を取得しないよう、排出が終わるまで公開しない。
+        isActive = false
+        frameHandler = nil
+        errorHandler = nil
         stateLock.unlock()
 
         sessionQueue.async { [weak self] in
             guard let self else { return }
+            self.removeRuntimeErrorObserver()
+            if self.session.isRunning {
+                self.session.stopRunning()
+            }
+            // 配送済みの旧フレームの callback が終わるまで待つ。
+            self.videoOutputQueue.sync {}
+
+            self.stateLock.lock()
+            guard self.generation == targetGeneration else {
+                self.stateLock.unlock()
+                return
+            }
+            self.isActive = true
+            self.frameRateLimiter = FrameRateLimiter(targetFPS: configuration.targetFPS)
+            self.frameHandler = onFrame
+            self.errorHandler = onError
+            self.stateLock.unlock()
+
             self.configureAndStart(
                 deviceID: deviceID,
                 configuration: configuration,
@@ -229,6 +252,7 @@ public final class AVFoundationCameraSession: NSObject, CameraSessionControlling
 
         sessionQueue.async { [weak self] in
             guard let self else { return }
+            self.removeRuntimeErrorObserver()
             if self.session.isRunning {
                 self.session.stopRunning()
             }
@@ -252,10 +276,6 @@ public final class AVFoundationCameraSession: NSObject, CameraSessionControlling
         expectedGeneration: UInt64
     ) {
         guard isCurrentGeneration(expectedGeneration) else { return }
-
-        if session.isRunning {
-            session.stopRunning()
-        }
 
         guard let device = AVCaptureDevice(uniqueID: deviceID.uniqueID) else {
             reportError("指定されたカメラ（\(deviceID.uniqueID)）が見つかりません。", expectedGeneration: expectedGeneration)
@@ -299,7 +319,33 @@ public final class AVFoundationCameraSession: NSObject, CameraSessionControlling
         Self.configureFrameRate(for: device, targetFPS: configuration.targetFPS)
 
         guard isCurrentGeneration(expectedGeneration) else { return }
+        observeRuntimeErrors(expectedGeneration: expectedGeneration)
+        // `startRunning()` は失敗しても例外を投げないため、通知と起動後の状態の両方で検知する。
         session.startRunning()
+        if !session.isRunning {
+            reportError("カメラセッションを開始できませんでした。", expectedGeneration: expectedGeneration)
+        }
+    }
+
+    private func observeRuntimeErrors(expectedGeneration: UInt64) {
+        runtimeErrorObserver = NotificationCenter.default.addObserver(
+            forName: AVCaptureSession.runtimeErrorNotification,
+            object: session,
+            queue: nil
+        ) { [weak self] notification in
+            let error = notification.userInfo?[AVCaptureSessionErrorKey] as? NSError
+            let detail = error?.localizedDescription ?? "不明なエラー"
+            self?.reportError(
+                "カメラセッションでエラーが発生しました: \(detail)",
+                expectedGeneration: expectedGeneration
+            )
+        }
+    }
+
+    private func removeRuntimeErrorObserver() {
+        guard let observer = runtimeErrorObserver else { return }
+        NotificationCenter.default.removeObserver(observer)
+        runtimeErrorObserver = nil
     }
 
     private func reportError(_ message: String, expectedGeneration: UInt64) {
