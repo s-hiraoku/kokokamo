@@ -19,6 +19,7 @@ final class FaceTrackingLogicTests: XCTestCase {
                 width: width,
                 height: height
             ),
+            imageSize: CGSize(width: 640, height: 480),
             yaw: 0,
             pitch: 0,
             roll: 0,
@@ -84,20 +85,20 @@ final class FaceTrackingLogicTests: XCTestCase {
         XCTAssertTrue(detected.shouldNotify)
         XCTAssertFalse(detected.didTransitionToNoFace)
 
-        // First missing frame starts the timer (0ms elapsed -> keeps tracking)
+        // First missing frame, 100ms after the last detection -> keeps tracking
         let miss0 = machine.ingest(sample: nil, at: 1.1)
         XCTAssertEqual(miss0.state, .tracking(first))
         XCTAssertFalse(miss0.shouldNotify)
         XCTAssertFalse(miss0.didTransitionToNoFace)
 
         // 499ms elapsed -> still keeps last tracking state
-        let miss499 = machine.ingest(sample: nil, at: 1.599)
+        let miss499 = machine.ingest(sample: nil, at: 1.499)
         XCTAssertEqual(miss499.state, .tracking(first))
         XCTAssertFalse(miss499.shouldNotify)
         XCTAssertFalse(miss499.didTransitionToNoFace)
 
         // 500ms elapsed -> transitions to .noFace and notifies once
-        let miss500 = machine.ingest(sample: nil, at: 1.6)
+        let miss500 = machine.ingest(sample: nil, at: 1.5)
         XCTAssertEqual(miss500.state, .noFace)
         XCTAssertTrue(miss500.shouldNotify)
         XCTAssertTrue(miss500.didTransitionToNoFace)
@@ -119,14 +120,25 @@ final class FaceTrackingLogicTests: XCTestCase {
         _ = machine.ingest(sample: nil, at: 0.4) // 300ms missing
         _ = machine.ingest(sample: second, at: 0.45) // recovered
 
-        // New absence starts at 0.5 -> at 0.9 (400ms elapsed) still tracking `second`
+        // Timeout restarts from 0.45 -> at 0.9 (450ms elapsed) still tracking `second`
         _ = machine.ingest(sample: nil, at: 0.5)
         let stillTracking = machine.ingest(sample: nil, at: 0.9)
         XCTAssertEqual(stillTracking.state, .tracking(second))
         XCTAssertFalse(stillTracking.didTransitionToNoFace)
 
-        // Reaches 500ms at 1.0 -> transitions to .noFace
-        let lost = machine.ingest(sample: nil, at: 1.0)
+        // Past 500ms since 0.45 -> transitions to .noFace
+        let lost = machine.ingest(sample: nil, at: 0.96)
+        XCTAssertEqual(lost.state, .noFace)
+        XCTAssertTrue(lost.didTransitionToNoFace)
+    }
+
+    func testFirstMissingFrameAfterLongGapTransitionsImmediately() {
+        var machine = FaceTrackingStateMachine(noFaceTimeout: 0.5)
+        let first = makeSample(centerX: 0.5, centerY: 0.5, width: 0.3, height: 0.3)
+
+        _ = machine.ingest(sample: first, at: 0.0)
+        let lost = machine.ingest(sample: nil, at: 2.0)
+
         XCTAssertEqual(lost.state, .noFace)
         XCTAssertTrue(lost.didTransitionToNoFace)
     }

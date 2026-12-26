@@ -23,9 +23,12 @@ public final class FaceCapturePipeline {
     private var lifecycle: CaptureLifecycleStateMachine
     private var trackingStateMachine: FaceTrackingStateMachine
     private var isObservingCameraChanges = false
+    /// カメラ接続監視の購読ごとの世代。停止前に積まれた通知タスクを再購読後に処理しないために使う。
+    private var cameraObservationGeneration: UInt64 = 0
     private var isObservingPowerAndLock = false
     private var startRequestGeneration: UInt64 = 0
     private var sessionRunToken: UInt64 = 0
+    private var pipelineStateRevision: UInt64 = 0
 
     public init(
         configuration: CaptureConfiguration = CaptureConfiguration(),
@@ -157,10 +160,12 @@ public final class FaceCapturePipeline {
     private func startObservingCameraChangesIfNeeded() {
         guard !isObservingCameraChanges else { return }
         isObservingCameraChanges = true
+        cameraObservationGeneration &+= 1
+        let generation = cameraObservationGeneration
 
         cameraDiscovery.startObservingChanges { [weak self] devices in
             Task { @MainActor [weak self] in
-                self?.handleCameraDevicesUpdated(devices)
+                self?.handleCameraDevicesUpdated(devices, generation: generation)
             }
         }
     }
@@ -186,6 +191,7 @@ public final class FaceCapturePipeline {
     private func stopObservingCameraChanges() {
         guard isObservingCameraChanges else { return }
         isObservingCameraChanges = false
+        cameraObservationGeneration &+= 1
         cameraDiscovery.stopObservingChanges()
     }
 
@@ -207,7 +213,8 @@ public final class FaceCapturePipeline {
         onCameraDevicesChange?(event)
     }
 
-    private func handleCameraDevicesUpdated(_ devices: [CameraDeviceInfo]) {
+    private func handleCameraDevicesUpdated(_ devices: [CameraDeviceInfo], generation: UInt64) {
+        guard generation == cameraObservationGeneration else { return }
         let previousDevices = availableCameras
         let selection = CameraSelector.select(from: devices, preferredID: preferredCameraID)
         availableCameras = devices
@@ -246,19 +253,26 @@ public final class FaceCapturePipeline {
         apply(CaptureLifecycleTransition(previousState: previous, state: lifecycle.state))
     }
 
+    /// 通知の受信側は `pause()` などを再入呼び出しできるため、
+    /// セッション操作をすべて終えてから通知する。
     private func apply(_ transition: CaptureLifecycleTransition) {
         let nextState = transition.state
         let stateDidChange = pipelineState != nextState
         pipelineState = nextState
+        if stateDidChange {
+            pipelineStateRevision &+= 1
+        }
+        let revision = pipelineStateRevision
+        var trackingReset: FaceTrackingUpdate?
 
         if transition.shouldStopSession {
             sessionRunToken &+= 1
             sessionController.stopCapture()
-            resetTrackingState()
+            trackingReset = resetTrackingState()
         } else if let camera = transition.cameraToStart {
             sessionRunToken &+= 1
             let token = sessionRunToken
-            resetTrackingState()
+            trackingReset = resetTrackingState()
             sessionController.startCapture(
                 deviceID: camera.id,
                 configuration: configuration,
@@ -275,7 +289,11 @@ public final class FaceCapturePipeline {
             )
         }
 
-        if stateDidChange {
+        if let trackingReset, trackingReset.shouldNotify {
+            onTrackingStateChange?(trackingReset.state)
+        }
+        // 追跡通知の中で状態が遷移した場合、内側の呼び出しが通知済みなので古い状態は送らない。
+        if stateDidChange, revision == pipelineStateRevision {
             onPipelineStateChange?(nextState)
         }
     }
@@ -301,11 +319,10 @@ public final class FaceCapturePipeline {
         }
     }
 
-    private func resetTrackingState() {
+    /// 追跡状態を初期化する。通知は呼び出し元がセッション操作の完了後に行う。
+    private func resetTrackingState() -> FaceTrackingUpdate {
         let update = trackingStateMachine.reset()
         trackingState = update.state
-        if update.shouldNotify {
-            onTrackingStateChange?(update.state)
-        }
+        return update
     }
 }

@@ -149,6 +149,7 @@ final class FaceCapturePipelineTests: XCTestCase {
                 width: size,
                 height: size
             ),
+            imageSize: CGSize(width: 640, height: 480),
             yaw: 0.1,
             pitch: -0.05,
             roll: 0.02,
@@ -204,12 +205,12 @@ final class FaceCapturePipelineTests: XCTestCase {
 
         // Under 500ms absence retains previous tracking state
         session.emitFrame([], at: 1.2)
-        session.emitFrame([], at: 1.65) // 450ms elapsed
+        session.emitFrame([], at: 1.45) // 450ms since last detection
         await drainMainActor()
         XCTAssertEqual(pipeline.trackingState, .tracking(mainUser))
 
         // >= 500ms absence transitions to .noFace
-        session.emitFrame([], at: 1.7)
+        session.emitFrame([], at: 1.5)
         await drainMainActor()
         XCTAssertEqual(pipeline.trackingState, .noFace)
         XCTAssertEqual(trackingHistory, [.tracking(mainUser), .noFace])
@@ -422,6 +423,54 @@ final class FaceCapturePipelineTests: XCTestCase {
         pipeline.start()
         XCTAssertEqual(pipeline.pipelineState, .running(builtIn))
         XCTAssertTrue(session.isRunning)
+    }
+
+    func testCameraNotificationQueuedBeforeStopIsIgnoredAfterRestart() async {
+        let discovery = MockCameraDiscovery(cameras: [builtIn])
+        let session = MockCameraSessionController()
+        let pipeline = FaceCapturePipeline(
+            cameraDiscovery: discovery,
+            authorizationChecker: MockCameraAuthorizationChecker(status: .authorized),
+            sessionController: session,
+            powerAndLockObserver: MockPowerAndLockObserver()
+        )
+        pipeline.start()
+
+        // The disconnect task is still pending while the pipeline restarts
+        discovery.emitChange([])
+        pipeline.stop()
+        discovery.cameras = [builtIn]
+        pipeline.start()
+        await drainMainActor()
+
+        XCTAssertEqual(pipeline.pipelineState, .running(builtIn))
+        XCTAssertTrue(session.isRunning)
+    }
+
+    func testPauseFromTrackingCallbackDuringCameraSwitchKeepsSessionStopped() async {
+        let session = MockCameraSessionController()
+        let pipeline = FaceCapturePipeline(
+            cameraDiscovery: MockCameraDiscovery(cameras: [builtIn, external]),
+            authorizationChecker: MockCameraAuthorizationChecker(status: .authorized),
+            sessionController: session,
+            powerAndLockObserver: MockPowerAndLockObserver()
+        )
+        pipeline.start()
+        session.emitFrame([makeFace(timestamp: 1.0)], at: 1.0)
+        await drainMainActor()
+
+        var states: [CapturePipelineState] = []
+        pipeline.onPipelineStateChange = { states.append($0) }
+        pipeline.onTrackingStateChange = { [weak pipeline] state in
+            if state == .noFace {
+                pipeline?.pause()
+            }
+        }
+        pipeline.selectCamera(external.id)
+
+        XCTAssertEqual(pipeline.pipelineState, .pausedByUser)
+        XCTAssertFalse(session.isRunning)
+        XCTAssertEqual(states, [.pausedByUser])
     }
 
     func testReselectingCameraFromChangeCallbackKeepsStateConsistent() {

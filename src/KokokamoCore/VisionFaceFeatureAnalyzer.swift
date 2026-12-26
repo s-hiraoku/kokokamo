@@ -37,9 +37,15 @@ public struct VisionFaceFeatureAnalyzer: FaceFeatureAnalyzing {
         try handler.perform([request])
 
         let observations = request.results ?? []
+        let imageSize = Self.orientedImageSize(
+            width: CVPixelBufferGetWidth(pixelBuffer),
+            height: CVPixelBufferGetHeight(pixelBuffer),
+            orientation: orientation
+        )
         return observations.map { observation in
             Self.extractSample(
                 from: observation,
+                imageSize: imageSize,
                 timestamp: timestamp,
                 blinkEARThreshold: blinkEARThreshold
             )
@@ -53,8 +59,23 @@ public struct VisionFaceFeatureAnalyzer: FaceFeatureAnalyzing {
         return request
     }
 
+    /// Vision の座標系（向き補正後の画像）に合わせた画素寸法。90 度回転する向きでは幅と高さを入れ替える。
+    static func orientedImageSize(
+        width: Int,
+        height: Int,
+        orientation: CGImagePropertyOrientation
+    ) -> CGSize {
+        switch orientation {
+        case .left, .leftMirrored, .right, .rightMirrored:
+            return CGSize(width: height, height: width)
+        default:
+            return CGSize(width: width, height: height)
+        }
+    }
+
     static func extractSample(
         from observation: VNFaceObservation,
+        imageSize: CGSize,
         timestamp: TimeInterval,
         blinkEARThreshold: Double = FaceFeatureExtractor.defaultBlinkEARThreshold
     ) -> FaceFeatureSample {
@@ -71,6 +92,7 @@ public struct VisionFaceFeatureAnalyzer: FaceFeatureAnalyzing {
             timestamp: timestamp,
             confidence: Double(observation.confidence),
             boundingBox: normalizedBox,
+            imageSize: imageSize,
             yaw: observation.yaw?.doubleValue,
             pitch: observation.pitch?.doubleValue,
             roll: observation.roll?.doubleValue,

@@ -25,6 +25,7 @@ final class FaceFeatureExtractorTests: XCTestCase {
             timestamp: 12.5,
             confidence: 0.96,
             boundingBox: NormalizedRect(x: 0.3, y: 0.2, width: 0.4, height: 0.5),
+            imageSize: CGSize(width: 500, height: 400), // face box = 200 x 200 px
             yaw: 0.12,
             pitch: -0.05,
             roll: 0.0,
@@ -65,11 +66,37 @@ final class FaceFeatureExtractorTests: XCTestCase {
         XCTAssertFalse(sample.quality.isLikelyBlinking)
     }
 
+    func testEyeAspectRatioUsesPixelProportionsForNonSquareImageAndFaceBox() throws {
+        // Face box = 0.25 * 640 x 0.5 * 480 = 160 x 240 px -> vertical scale 1.5
+        let eye = openEyeContour(originX: 0.20, originY: 0.60, width: 0.20, height: 0.02)
+
+        let sample = FaceFeatureExtractor.makeSample(
+            timestamp: 3.0,
+            confidence: 0.9,
+            boundingBox: NormalizedRect(x: 0.3, y: 0.2, width: 0.25, height: 0.5),
+            imageSize: CGSize(width: 640, height: 480),
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            leftEyePoints: eye,
+            leftPupilPoints: [NormalizedPoint(x: 0.30, y: 0.615)],
+            rightEyePoints: [],
+            rightPupilPoints: []
+        )
+
+        // Raw EAR would be 0.10 (< 0.15); in pixels it is 4.8 px / 32 px = 0.15
+        XCTAssertEqual(try XCTUnwrap(sample.quality.leftEyeAspectRatio), 0.15, accuracy: 1e-9)
+        let pupil = try XCTUnwrap(sample.leftEye?.pupilRelativePosition)
+        XCTAssertEqual(pupil.x, 0.5, accuracy: 1e-9)
+        XCTAssertEqual(pupil.y, 0.75, accuracy: 1e-9)
+    }
+
     func testPreservesNilPoseAndSanitizesNonFiniteAngles() {
         let sample = FaceFeatureExtractor.makeSample(
             timestamp: 1.0,
             confidence: 0.8,
             boundingBox: NormalizedRect(x: 0.2, y: 0.2, width: 0.3, height: 0.3),
+            imageSize: CGSize(width: 480, height: 480),
             yaw: 0.0,
             pitch: nil,
             roll: .nan,
@@ -99,6 +126,7 @@ final class FaceFeatureExtractorTests: XCTestCase {
             timestamp: 2.0,
             confidence: 0.9,
             boundingBox: NormalizedRect(x: 0.3, y: 0.3, width: 0.4, height: 0.4),
+            imageSize: CGSize(width: 480, height: 480),
             yaw: 0.0,
             pitch: 0.0,
             roll: 0.0,

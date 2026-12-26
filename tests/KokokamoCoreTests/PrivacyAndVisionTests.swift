@@ -33,6 +33,7 @@ final class PrivacyAndVisionTests: XCTestCase {
 
         let sample = VisionFaceFeatureAnalyzer.extractSample(
             from: observation,
+            imageSize: CGSize(width: 640, height: 480),
             timestamp: 4.25
         )
 
@@ -52,11 +53,26 @@ final class PrivacyAndVisionTests: XCTestCase {
             yaw: NSNumber(value: 0.0),
             pitch: nil
         )
-        let partialSample = VisionFaceFeatureAnalyzer.extractSample(from: missingPitch, timestamp: 5.0)
+        let partialSample = VisionFaceFeatureAnalyzer.extractSample(
+            from: missingPitch,
+            imageSize: CGSize(width: 640, height: 480),
+            timestamp: 5.0
+        )
         XCTAssertEqual(partialSample.headPose.yaw, 0.0)
         XCTAssertNil(partialSample.headPose.pitch)
         XCTAssertNil(partialSample.headPose.roll)
         XCTAssertFalse(partialSample.quality.hasCompleteHeadPose)
+    }
+
+    func testVisionImageSizeSwapsDimensionsForRotatedOrientations() {
+        XCTAssertEqual(
+            VisionFaceFeatureAnalyzer.orientedImageSize(width: 640, height: 480, orientation: .up),
+            CGSize(width: 640, height: 480)
+        )
+        XCTAssertEqual(
+            VisionFaceFeatureAnalyzer.orientedImageSize(width: 640, height: 480, orientation: .right),
+            CGSize(width: 480, height: 640)
+        )
     }
 
     func testVisionAnalyzerConfigures76PointLandmarksRequest() {

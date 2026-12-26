@@ -71,14 +71,14 @@ public struct FaceTrackingUpdate: Equatable, Sendable {
 
 /// 顔の未検出タイムアウト（デフォルト 500ms）を管理する状態機械。
 ///
-/// 顔が検出できない状態が `noFaceTimeout` 以上連続した場合に `.noFace` へ遷移する。
+/// 最後に顔を検出した時刻から `noFaceTimeout` 以上経過した未検出フレームで `.noFace` へ遷移する。
 /// タイムアウト未満の一瞬の欠損は直近の `.tracking` 状態を維持する。
 public struct FaceTrackingStateMachine: Sendable {
     public static let defaultNoFaceTimeout: TimeInterval = 0.5
 
     public let noFaceTimeout: TimeInterval
     public private(set) var state: FaceTrackingState = .noFace
-    private var missingSince: TimeInterval?
+    private var lastDetectedAt: TimeInterval?
 
     public init(noFaceTimeout: TimeInterval = defaultNoFaceTimeout) {
         self.noFaceTimeout = max(0, noFaceTimeout)
@@ -91,7 +91,7 @@ public struct FaceTrackingStateMachine: Sendable {
         at timestamp: TimeInterval
     ) -> FaceTrackingUpdate {
         if let sample {
-            missingSince = nil
+            lastDetectedAt = timestamp
             state = .tracking(sample)
             return FaceTrackingUpdate(
                 state: state,
@@ -108,11 +108,9 @@ public struct FaceTrackingStateMachine: Sendable {
                 didTransitionToNoFace: false
             )
         case .tracking:
-            let start = missingSince ?? timestamp
-            missingSince = start
-            let elapsed = max(0, timestamp - start)
+            let elapsed = max(0, timestamp - (lastDetectedAt ?? timestamp))
             if elapsed >= noFaceTimeout {
-                missingSince = nil
+                lastDetectedAt = nil
                 state = .noFace
                 return FaceTrackingUpdate(
                     state: .noFace,
@@ -137,7 +135,7 @@ public struct FaceTrackingStateMachine: Sendable {
         } else {
             wasTracking = false
         }
-        missingSince = nil
+        lastDetectedAt = nil
         state = .noFace
         return FaceTrackingUpdate(
             state: .noFace,

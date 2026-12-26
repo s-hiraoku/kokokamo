@@ -171,10 +171,14 @@ public enum FaceFeatureExtractor {
     public static let defaultBlinkEARThreshold: Double = 0.15
     private static let minimumDimension: Double = 1e-6
 
+    /// - Parameters:
+    ///   - imageSize: 解析した画像の向き補正後の画素寸法。
+    ///   - leftEyePoints: 目と瞳の点群は、いずれも顔バウンディングボックス基準の正規化座標。
     public static func makeSample(
         timestamp: TimeInterval,
         confidence: Double,
         boundingBox: NormalizedRect,
+        imageSize: CGSize,
         yaw: Double?,
         pitch: Double?,
         roll: Double?,
@@ -185,8 +189,17 @@ public enum FaceFeatureExtractor {
         blinkEARThreshold: Double = defaultBlinkEARThreshold
     ) -> FaceFeatureSample {
         let headPose = HeadPose(yaw: yaw, pitch: pitch, roll: roll)
-        let leftEye = eyeFeature(eyePoints: leftEyePoints, pupilPoints: leftPupilPoints)
-        let rightEye = eyeFeature(eyePoints: rightEyePoints, pupilPoints: rightPupilPoints)
+        let verticalScale = pixelAspectScale(boundingBox: boundingBox, imageSize: imageSize)
+        let leftEye = eyeFeature(
+            eyePoints: leftEyePoints,
+            pupilPoints: leftPupilPoints,
+            verticalScale: verticalScale
+        )
+        let rightEye = eyeFeature(
+            eyePoints: rightEyePoints,
+            pupilPoints: rightPupilPoints,
+            verticalScale: verticalScale
+        )
 
         let leftEAR = leftEye?.aspectRatio
         let rightEAR = rightEye?.aspectRatio
@@ -224,15 +237,29 @@ public enum FaceFeatureExtractor {
         )
     }
 
+    /// 顔ボックス基準の座標で、x の単位に対する y の単位の画素長の比。
+    private static func pixelAspectScale(boundingBox: NormalizedRect, imageSize: CGSize) -> Double {
+        let pixelWidth = boundingBox.width * Double(imageSize.width)
+        let pixelHeight = boundingBox.height * Double(imageSize.height)
+        let scale = pixelHeight / pixelWidth
+        return scale.isFinite && scale > 0 ? scale : 1.0
+    }
+
     /// 目の輪郭点群と瞳点群から、瞳の相対位置および EAR を計算する。
+    ///
+    /// `verticalScale` は y 座標を x 座標と同じ画素単位にそろえる倍率で、EAR の計算に使う。
     public static func eyeFeature(
         eyePoints: [NormalizedPoint],
-        pupilPoints: [NormalizedPoint]
+        pupilPoints: [NormalizedPoint],
+        verticalScale: Double = 1.0
     ) -> EyeFeature? {
         guard !eyePoints.isEmpty else { return nil }
 
         let bounds = boundingBox(of: eyePoints)
-        let ear = eyeAspectRatio(eyePoints: eyePoints, bounds: bounds)
+        // 瞳の相対位置は軸ごとに正規化するため、倍率の適用は EAR だけでよい。
+        let ear = eyeAspectRatio(
+            eyePoints: eyePoints.map { NormalizedPoint(x: $0.x, y: $0.y * verticalScale) }
+        )
         let relativePupil = relativePupilPosition(pupilPoints: pupilPoints, eyeBounds: bounds)
 
         if ear == nil && relativePupil == nil {
