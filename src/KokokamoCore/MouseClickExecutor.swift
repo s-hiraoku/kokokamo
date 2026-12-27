@@ -92,13 +92,14 @@ public protocol MouseClickExecuting: Sendable {
 /// CoreGraphics のマウスイベント送出を差し替え可能にする内部ドライバ。
 protocol CGMouseEventPosting: Sendable {
     func currentCursorPosition() -> QuartzPoint?
-    func postMouseEvent(
+    /// イベントを生成し、送出する処理を返す。生成に失敗した場合は何も送出せず例外を投げる。
+    func makeMouseEvent(
         type: CGEventType,
         location: QuartzPoint,
         button: CGMouseButton,
         clickState: Int64,
         modifiers: ModifierFlags
-    ) throws
+    ) throws -> () -> Void
 }
 
 /// 実環境の `CGEvent` 送出実装。
@@ -111,13 +112,13 @@ struct CoreGraphicsMouseEventPoster: CGMouseEventPosting {
         return QuartzPoint(x: Double(location.x), y: Double(location.y))
     }
 
-    func postMouseEvent(
+    func makeMouseEvent(
         type: CGEventType,
         location: QuartzPoint,
         button: CGMouseButton,
         clickState: Int64,
         modifiers: ModifierFlags
-    ) throws {
+    ) throws -> () -> Void {
         let source = CGEventSource(stateID: .hidSystemState)
         let cgPoint = CGPoint(x: location.x, y: location.y)
         guard let event = CGEvent(
@@ -134,7 +135,7 @@ struct CoreGraphicsMouseEventPoster: CGMouseEventPosting {
         if !modifiers.isEmpty {
             event.flags = Self.cgEventFlags(from: modifiers)
         }
-        event.post(tap: .cghidEventTap)
+        return { event.post(tap: .cghidEventTap) }
     }
 
     static func cgEventFlags(from modifiers: ModifierFlags) -> CGEventFlags {
@@ -177,35 +178,36 @@ public final class CGEventMouseClickExecutor: MouseClickExecuting, @unchecked Se
         let downType = action.button.mouseDownEventType
         let upType = action.button.mouseUpEventType
 
+        // ボタンが押されたまま残らないよう、全イベントの生成に成功してから送出する。
+        var posts: [() -> Void] = []
         for clickIndex in 1...action.clickCount {
             let clickState = Int64(clickIndex)
-            try poster.postMouseEvent(
-                type: downType,
-                location: request.point,
-                button: button,
-                clickState: clickState,
-                modifiers: action.modifiers
-            )
-            try poster.postMouseEvent(
-                type: upType,
-                location: request.point,
-                button: button,
-                clickState: clickState,
-                modifiers: action.modifiers
-            )
+            for type in [downType, upType] {
+                posts.append(try poster.makeMouseEvent(
+                    type: type,
+                    location: request.point,
+                    button: button,
+                    clickState: clickState,
+                    modifiers: action.modifiers
+                ))
+            }
         }
 
         if request.cursorPolicy == .restorePreviousPosition,
            let previousCursor,
            previousCursor.x.isFinite,
            previousCursor.y.isFinite {
-            try poster.postMouseEvent(
+            posts.append(try poster.makeMouseEvent(
                 type: .mouseMoved,
                 location: previousCursor,
                 button: .left,
                 clickState: 0,
                 modifiers: []
-            )
+            ))
+        }
+
+        for post in posts {
+            post()
         }
     }
 }

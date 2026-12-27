@@ -147,11 +147,14 @@ public struct InputControlStateMachine: Sendable {
 
     /// 候補表示モードを開始し、現在のページに割り当てられたラベルキーを登録する。
     public mutating func activateCandidateMode(bindings: [CandidateLabelBinding]) {
+        // 検索中に始まったホットキー再押しは、検索完了が押下と離上の間に入っても取消として成立させる。
+        if !isSearchPending {
+            pendingSingleModifierTap = nil
+            consumedModifierKeyCode = nil
+        }
         isSearchPending = false
         isCandidateModeActive = true
         activeBindingsByKeyCode = Self.indexBindings(bindings)
-        pendingSingleModifierTap = nil
-        consumedModifierKeyCode = nil
     }
 
     /// 候補表示モード中のページ切替等で、現在のラベルキー割り当てを更新する。
@@ -320,8 +323,9 @@ public struct InputControlStateMachine: Sendable {
         if isCandidateModeActive {
             isCandidateModeActive = false
             activeBindingsByKeyCode = [:]
+            // 押下を前面アプリへ通した場合は離上も通し、修飾キーの固着を防ぐ。
             return InputEventDecision(
-                disposition: .consume,
+                disposition: shouldConsumeRelease ? .consume : .passThrough,
                 actions: [.closeCandidates(.hotkey)]
             )
         } else {

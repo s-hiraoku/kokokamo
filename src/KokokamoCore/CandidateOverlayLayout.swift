@@ -159,6 +159,40 @@ public enum CandidateOverlayLayout {
         return "候補 \(page.items.count)件  Esc: 閉じる"
     }
 
+    /// ラベルと重ならないページング HUD の位置（ディスプレイ左上原点のローカル座標）を決める。
+    /// 下端、上端の順に試し、両方塞がっていれば下端に最も近い空き高さを使う。
+    /// 空きがまったくない場合は、重なり面積が最小の位置を返す。
+    public static func pagingHUDRect(
+        size: CGSize,
+        boundsSize: CGSize,
+        avoiding labelRects: [CGRect]
+    ) -> CGRect {
+        let x = max(16, (boundsSize.width - size.width) / 2.0)
+        let bottomY = max(40, boundsSize.height - size.height - 28)
+        let topY: CGFloat = 36
+        // バッジ外枠（1pt）と見た目の余白を含めて避ける。
+        let obstacles = labelRects.map { $0.insetBy(dx: -2, dy: -2) }
+
+        let gapYs = obstacles
+            .flatMap { [$0.minY - size.height, $0.maxY] }
+            .filter { $0 >= 0 && $0 + size.height <= boundsSize.height }
+            .sorted(by: >)
+        let rects = ([bottomY, topY] + gapYs).map {
+            CGRect(x: x, y: $0, width: size.width, height: size.height)
+        }
+
+        func overlapArea(_ rect: CGRect) -> CGFloat {
+            obstacles.reduce(0) { total, obstacle in
+                let overlap = rect.intersection(obstacle)
+                return overlap.isNull ? total : total + overlap.width * overlap.height
+            }
+        }
+
+        return rects.first { overlapArea($0) == 0 }
+            ?? rects.min { overlapArea($0) < overlapArea($1) }
+            ?? rects[0]
+    }
+
     /// 現在のオーバーレイ状態から、描画が必要なディスプレイ別の描画プランを生成する。
     public static func makeDisplayPlans(
         for state: CandidateOverlayState,

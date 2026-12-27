@@ -833,6 +833,109 @@ final class CandidateSelectionCoordinatorTests: XCTestCase {
         func dismiss() { isPresented = false }
     }
 
+    private final class DelayedCameraAuthorization: CameraAuthorizationChecking, @unchecked Sendable {
+        var onRequestAccess: (@Sendable () async -> Void)?
+        func currentStatus() -> CameraAuthorizationStatus { .notDetermined }
+        func requestAccess() async -> Bool {
+            await onRequestAccess?()
+            return true
+        }
+    }
+
+    private func makeLifecycleController(
+        authorization: any CameraAuthorizationChecking,
+        tapManager: MockEventTapManager
+    ) -> (GazePrototypeController, FaceCapturePipeline) {
+        let camera = CameraDeviceInfo(
+            id: CameraIdentifier(uniqueID: "built-in-cam"),
+            localizedName: "Built-in Camera",
+            isBuiltIn: true
+        )
+        let displayProvider = MockDisplayProvider(displays: [mainDisplay])
+        let store = JSONCalibrationStore(
+            directoryURL: FileManager.default.temporaryDirectory
+                .appendingPathComponent("kokokamo-lifecycle-\(UUID().uuidString)", isDirectory: true)
+        )
+        let pipeline = FaceCapturePipeline(
+            cameraDiscovery: MockCameraDiscovery(cameras: [camera]),
+            authorizationChecker: authorization,
+            sessionController: MockCameraSession(),
+            powerAndLockObserver: MockPowerObserver()
+        )
+        let controller = GazePrototypeController(
+            pipeline: pipeline,
+            displayProvider: displayProvider,
+            store: store,
+            calibrationCoordinator: CalibrationSessionCoordinator(
+                displayProvider: displayProvider,
+                store: store,
+                overlayPresenter: MockCalibrationOverlay(),
+                tickInterval: 0,
+                clock: { 0 }
+            ),
+            validationCoordinator: ValidationSessionCoordinator(
+                displayProvider: displayProvider,
+                store: store,
+                overlayPresenter: MockCalibrationOverlay(),
+                tickInterval: 0,
+                clock: { 0 }
+            ),
+            gazeOverlay: MockGazeOverlay()
+        )
+        controller.attachCandidateSelectionCoordinator(CandidateSelectionCoordinator(
+            inputEngine: InputControlEngine(
+                eventTap: tapManager,
+                frontmostAppObserver: MockFrontmostAppObserver()
+            ),
+            searchEngine: UIElementSearchEngine(
+                windowListProvider: StaticWindowListProvider(windows: []),
+                accessibilityProvider: StaticAccessibilityProvider(rootsByWindowID: [:])
+            ),
+            displayProvider: displayProvider,
+            overlayPresenter: ObservingOverlayPresenter(timeline: EventTimeline()),
+            clickExecutor: RecordingClickExecutor(timeline: EventTimeline()),
+            gazeSnapshotProvider: { .noFace }
+        ))
+        return (controller, pipeline)
+    }
+
+    func testPermissionRevocationStopsCameraAndRetryRestartsIt() {
+        let tapManager = MockEventTapManager()
+        let (controller, pipeline) = makeLifecycleController(
+            authorization: MockCameraAuthorization(),
+            tapManager: tapManager
+        )
+        controller.start()
+        XCTAssertTrue(pipeline.pipelineState.isRunning)
+
+        _ = tapManager.emit(.tapDisabledByUserInput)
+
+        XCTAssertEqual(pipeline.pipelineState, .stopped)
+        XCTAssertNil(controller.latestGazeSnapshot)
+        XCTAssertEqual(controller.candidateInputStatus, .permissionRevoked)
+
+        XCTAssertTrue(controller.retryCandidateInputStart())
+        XCTAssertTrue(pipeline.pipelineState.isRunning)
+
+        controller.stop()
+    }
+
+    func testStopDuringPermissionRequestDoesNotStartInputMonitoring() async {
+        let authorization = DelayedCameraAuthorization()
+        let tapManager = MockEventTapManager()
+        let (controller, pipeline) = makeLifecycleController(
+            authorization: authorization,
+            tapManager: tapManager
+        )
+        authorization.onRequestAccess = { await MainActor.run { controller.stop() } }
+
+        await controller.startWithPermissionRequest()
+
+        XCTAssertEqual(pipeline.pipelineState, .stopped)
+        XCTAssertFalse(tapManager.isRunning)
+        XCTAssertEqual(controller.candidateInputStatus, .stopped)
+    }
+
     func testPrototypeControllerFeedsGazeSnapshotWhenDebugOverlayDisabledAndCancelsOnPause() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("kokokamo-p2-integration-\(UUID().uuidString)", isDirectory: true)

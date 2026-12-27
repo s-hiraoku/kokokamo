@@ -191,6 +191,10 @@ public final class GazePrototypeController {
     private var headOnlyModel: GazeEstimationModel?
     private var headAndPupilModel: GazeEstimationModel?
     private var pendingAction: PendingAction?
+    /// 開始要求の世代。`stop()` より前に権限応答を待っていた要求を無効化する。
+    private var startRequestGeneration: UInt64 = 0
+    /// 入力監視の権限取消でカメラを停止したか。監視の再試行に成功したらカメラも再開する。
+    private var isCameraStoppedByPermissionRevocation = false
 
     /// ホットキー押下時点での視線推定スナップショット取得可否。
     public var currentGazeSnapshotAvailability: GazeSnapshotAvailability {
@@ -325,6 +329,7 @@ public final class GazePrototypeController {
         coordinator.onEventTapPermissionRevoked = { [weak self] in
             guard let self else { return }
             self.candidateSelectionCoordinator?.stop()
+            self.stopCameraForPermissionRevocation()
             self.candidateInputStatus = .permissionRevoked
             self.lastStatusMessage = "アクセシビリティ／入力監視権限が取り消されたためホットキー監視を停止しました"
             self.notifySnapshot()
@@ -336,6 +341,13 @@ public final class GazePrototypeController {
     @discardableResult
     public func retryCandidateInputStart() -> Bool {
         let started = startCandidateInputIfPossible()
+        if started, isCameraStoppedByPermissionRevocation {
+            isCameraStoppedByPermissionRevocation = false
+            if pipeline.pipelineState == .stopped {
+                pipeline.start()
+                syncOverlayPresentation()
+            }
+        }
         notifySnapshot()
         return started
     }
@@ -344,6 +356,7 @@ public final class GazePrototypeController {
 
     /// カメラパイプラインを開始し、現在のカメラ×画面構成に一致するキャリブレーションを読み込む。
     public func start() {
+        isCameraStoppedByPermissionRevocation = false
         refreshDisplays()
         pipeline.start()
         if let camera = pipeline.pipelineState.activeCamera {
@@ -356,8 +369,11 @@ public final class GazePrototypeController {
 
     /// 必要に応じてカメラ権限を要求したうえで開始する。
     public func startWithPermissionRequest() async {
+        isCameraStoppedByPermissionRevocation = false
+        let requestGeneration = startRequestGeneration
         refreshDisplays()
         await pipeline.startWithPermissionRequest()
+        guard requestGeneration == startRequestGeneration else { return }
         if let camera = pipeline.pipelineState.activeCamera {
             loadSavedCalibration(for: camera.id)
         }
@@ -368,6 +384,8 @@ public final class GazePrototypeController {
 
     /// アプリ終了時などの完全停止。
     public func stop() {
+        startRequestGeneration &+= 1
+        isCameraStoppedByPermissionRevocation = false
         pendingAction = nil
         if calibrationCoordinator.isRunning {
             calibrationCoordinator.cancel()
@@ -516,6 +534,25 @@ public final class GazePrototypeController {
     }
 
     // MARK: - Private Wiring
+
+    /// 権限取消時にカメラ推定を止める。ユーザーの一時停止はそのまま保つ。
+    private func stopCameraForPermissionRevocation() {
+        startRequestGeneration &+= 1
+        pendingAction = nil
+        if calibrationCoordinator.isRunning {
+            calibrationCoordinator.cancel()
+        }
+        if validationCoordinator.isRunning {
+            validationCoordinator.cancel()
+        }
+        if pipeline.pipelineState != .pausedByUser {
+            isCameraStoppedByPermissionRevocation = pipeline.pipelineState != .stopped
+            pipeline.stop()
+        }
+        gazeOverlay.dismiss()
+        gazeEstimator.resetFilter()
+        latestGazeSnapshot = nil
+    }
 
     private func bindCallbacks() {
         pipeline.onTrackingStateChange = { [weak self] trackingState in

@@ -29,30 +29,31 @@ final class CandidateOverlayAndClickExecutorTests: XCTestCase {
 
     private final class MockMouseEventPoster: CGMouseEventPosting, @unchecked Sendable {
         var cursorPosition: QuartzPoint?
-        var shouldFail = false
+        var failingType: CGEventType?
         private(set) var events: [PostedMouseEvent] = []
 
         func currentCursorPosition() -> QuartzPoint? {
             cursorPosition
         }
 
-        func postMouseEvent(
+        func makeMouseEvent(
             type: CGEventType,
             location: QuartzPoint,
             button: CGMouseButton,
             clickState: Int64,
             modifiers: ModifierFlags
-        ) throws {
-            if shouldFail {
+        ) throws -> () -> Void {
+            if type == failingType {
                 throw ClickExecutionError.failedToCreateEvent
             }
-            events.append(PostedMouseEvent(
+            let event = PostedMouseEvent(
                 type: type,
                 location: location,
                 button: button,
                 clickState: clickState,
                 modifiers: modifiers
-            ))
+            )
+            return { self.events.append(event) }
         }
     }
 
@@ -143,7 +144,38 @@ final class CandidateOverlayAndClickExecutorTests: XCTestCase {
         XCTAssertTrue(controller.panels.isEmpty)
     }
 
+    // MARK: - Paging HUD Placement
+
+    func testPagingHUDAvoidsLabelsAtBothTopAndBottom() {
+        let labels = [
+            CGRect(x: 708, y: 848, width: 24, height: 20),
+            CGRect(x: 708, y: 40, width: 24, height: 20),
+        ]
+        let hud = CandidateOverlayLayout.pagingHUDRect(
+            size: CGSize(width: 300, height: 28),
+            boundsSize: CGSize(width: 1440, height: 900),
+            avoiding: labels
+        )
+
+        XCTAssertFalse(labels.contains { $0.intersects(hud) })
+        XCTAssertTrue(CGRect(x: 0, y: 0, width: 1440, height: 900).contains(hud))
+    }
+
     // MARK: - CGEventMouseClickExecutor
+
+    func testMouseUpCreationFailurePostsNoMouseDown() {
+        for (action, upType) in [(ClickAction.leftClick, CGEventType.leftMouseUp), (.rightClick, .rightMouseUp)] {
+            let poster = MockMouseEventPoster()
+            poster.failingType = upType
+            let executor = CGEventMouseClickExecutor(poster: poster)
+
+            XCTAssertThrowsError(try executor.execute(ClickExecutionRequest(
+                point: QuartzPoint(x: 10, y: 10),
+                action: action
+            )))
+            XCTAssertTrue(poster.events.isEmpty)
+        }
+    }
 
     func testLeftClickStayAtTargetPostsDownThenUpAtQuartzPoint() throws {
         let poster = MockMouseEventPoster()

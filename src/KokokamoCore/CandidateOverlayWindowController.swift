@@ -289,19 +289,13 @@ private final class CandidateOverlayView: NSView {
         let horizontalPadding: CGFloat = 14
         let pillWidth = min(bounds.width - 32, ceil(textSize.width) + horizontalPadding * 2)
         let pillHeight: CGFloat = 28
-        let pillX = max(16, (bounds.width - pillWidth) / 2.0)
-
-        let bottomY = max(40, bounds.height - pillHeight - 28)
-        let topY: CGFloat = 36
-        let bottomRect = NSRect(x: pillX, y: bottomY, width: pillWidth, height: pillHeight)
-        let topRect = NSRect(x: pillX, y: topY, width: pillWidth, height: pillHeight)
-
-        let labelLocalRects = placedLabels.map {
-            CandidateOverlayLayout.localRect(for: $0.frame, in: display)
-        }
-        let bottomIntersects = labelLocalRects.contains { $0.intersects(bottomRect) }
-        let topIntersects = labelLocalRects.contains { $0.intersects(topRect) }
-        let hudRect = (bottomIntersects && !topIntersects) ? topRect : bottomRect
+        let hudRect = CandidateOverlayLayout.pagingHUDRect(
+            size: CGSize(width: pillWidth, height: pillHeight),
+            boundsSize: bounds.size,
+            avoiding: placedLabels.map {
+                CandidateOverlayLayout.localRect(for: $0.frame, in: display)
+            }
+        )
 
         let path = NSBezierPath(roundedRect: hudRect, xRadius: pillHeight / 2.0, yRadius: pillHeight / 2.0)
         NSColor(calibratedWhite: 0.08, alpha: 0.84).setFill()
