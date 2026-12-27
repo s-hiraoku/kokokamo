@@ -31,6 +31,10 @@ public struct PrototypeStatusSnapshot: Equatable, Sendable {
     public let lastValidationReport: GazeValidationReport?
     public let statusMessage: String
     public let candidateInputStatus: CandidateInputStatus
+    public let permissionState: PermissionOverallState
+    public let permissionSnapshot: PermissionSnapshot
+    public let isOnlineCalibrationEnabled: Bool
+    public let hasOnlineCalibrationOffset: Bool
 
     public init(
         pipelineState: CapturePipelineState,
@@ -44,7 +48,11 @@ public struct PrototypeStatusSnapshot: Equatable, Sendable {
         activeRecord: CalibrationRecord?,
         lastValidationReport: GazeValidationReport?,
         statusMessage: String,
-        candidateInputStatus: CandidateInputStatus = .disabled
+        candidateInputStatus: CandidateInputStatus = .disabled,
+        permissionState: PermissionOverallState = .allGranted,
+        permissionSnapshot: PermissionSnapshot = .allBaselineGranted,
+        isOnlineCalibrationEnabled: Bool = false,
+        hasOnlineCalibrationOffset: Bool = false
     ) {
         self.pipelineState = pipelineState
         self.activity = activity
@@ -58,6 +66,15 @@ public struct PrototypeStatusSnapshot: Equatable, Sendable {
         self.lastValidationReport = lastValidationReport
         self.statusMessage = statusMessage
         self.candidateInputStatus = candidateInputStatus
+        self.permissionState = permissionState
+        self.permissionSnapshot = permissionSnapshot
+        self.isOnlineCalibrationEnabled = isOnlineCalibrationEnabled
+        self.hasOnlineCalibrationOffset = hasOnlineCalibrationOffset
+    }
+
+    /// メニューバー UI 表示用のプレゼンテーションモデル。
+    public var menuBarPresentation: MenuBarPresentation {
+        MenuBarPresentation(snapshot: self)
     }
 
     /// メニューバー上のカメラ稼働状態表示文字列。
@@ -177,11 +194,16 @@ public final class GazePrototypeController {
     public private(set) var candidateSelectionCoordinator: CandidateSelectionCoordinator?
     public private(set) var candidateInputStatus: CandidateInputStatus = .disabled
     public private(set) var latestGazeSnapshot: GazeSnapshot?
+    public private(set) var permissionMonitor: PermissionMonitor?
+    public private(set) var isOnlineCalibrationEnabled: Bool = false
+    public private(set) var hasOnlineCalibrationOffset: Bool = false
 
     public var onSnapshotChange: ((PrototypeStatusSnapshot) -> Void)?
     public var onValidationReport: ((GazeValidationReport) -> Void)?
     /// 候補選択・クリック完了イベントの転送フック（試作3のオンライン補正で利用）。
     public var onCandidateSelected: ((CandidateSelectionEvent) -> Void)?
+    /// オンライン補正のリセット要求フック（試作3で接続）。
+    public var onResetOnlineCalibration: (() -> Void)?
 
     private let displayProvider: any DisplayProviding
     private let store: any CalibrationStoring
@@ -195,6 +217,12 @@ public final class GazePrototypeController {
     private var startRequestGeneration: UInt64 = 0
     /// 入力監視の権限取消でカメラを停止したか。監視の再試行に成功したらカメラも再開する。
     private var isCameraStoppedByPermissionRevocation = false
+    /// コントローラが起動済みか（権限復帰時の自動再開判定に使う）。
+    private var isStarted = false
+    /// 権限取消前にユーザーが明示的に一時停止していたか。
+    private var wasPausedByUserBeforePermissionStop = false
+    /// 権限遷移ハンドラの再入を防ぐフラグ。
+    private var isHandlingPermissionTransition = false
 
     /// ホットキー押下時点での視線推定スナップショット取得可否。
     public var currentGazeSnapshotAvailability: GazeSnapshotAvailability {
@@ -237,7 +265,11 @@ public final class GazePrototypeController {
             activeRecord: activeRecord,
             lastValidationReport: lastValidationReport,
             statusMessage: lastStatusMessage,
-            candidateInputStatus: candidateInputStatus
+            candidateInputStatus: candidateInputStatus,
+            permissionState: permissionMonitor?.state ?? .allGranted,
+            permissionSnapshot: permissionMonitor?.lastSnapshot ?? .allBaselineGranted,
+            isOnlineCalibrationEnabled: isOnlineCalibrationEnabled,
+            hasOnlineCalibrationOffset: hasOnlineCalibrationOffset
         )
     }
 
@@ -251,7 +283,8 @@ public final class GazePrototypeController {
         gazeEstimator: GazeEstimator = GazeEstimator(filter: OneEuroPointFilter()),
         initialModelMode: GazeModelMode = .headAndPupil,
         isOverlayEnabled: Bool = true,
-        autoValidateAfterCalibration: Bool = true
+        autoValidateAfterCalibration: Bool = true,
+        permissionMonitor: PermissionMonitor? = nil
     ) {
         self.pipeline = pipeline
         self.displayProvider = displayProvider
@@ -265,6 +298,9 @@ public final class GazePrototypeController {
         self.autoValidateAfterCalibration = autoValidateAfterCalibration
 
         bindCallbacks()
+        if let permissionMonitor {
+            attachPermissionMonitor(permissionMonitor)
+        }
     }
 
     public static func makeSystemDefault(
@@ -273,7 +309,8 @@ public final class GazePrototypeController {
         enableCandidateSelection: Bool = true,
         candidateConfiguration: CandidateSessionConfiguration = CandidateSessionConfiguration(
             excludedOwnerPIDs: [ProcessInfo.processInfo.processIdentifier]
-        )
+        ),
+        permissionMonitor: PermissionMonitor? = nil
     ) -> GazePrototypeController {
         let displayProvider = SystemDisplayProvider()
         let pipeline = FaceCapturePipeline.makeSystemDefault()
@@ -288,6 +325,7 @@ public final class GazePrototypeController {
             overlayPresenter: CalibrationOverlayWindowController(purpose: .validation)
         )
         let gazeOverlay = GazeOverlayWindowController()
+        let resolvedPermissionMonitor = permissionMonitor ?? PermissionMonitor.makeSystemDefault()
         let controller = GazePrototypeController(
             pipeline: pipeline,
             displayProvider: displayProvider,
@@ -295,7 +333,8 @@ public final class GazePrototypeController {
             calibrationCoordinator: calibrationCoordinator,
             validationCoordinator: validationCoordinator,
             gazeOverlay: gazeOverlay,
-            autoValidateAfterCalibration: autoValidateAfterCalibration
+            autoValidateAfterCalibration: autoValidateAfterCalibration,
+            permissionMonitor: resolvedPermissionMonitor
         )
 
         if enableCandidateSelection {
@@ -319,15 +358,36 @@ public final class GazePrototypeController {
         return controller
     }
 
+    /// 権限モニタ（状態機械・定期監視・システム設定ショートカット）を接続する。
+    public func attachPermissionMonitor(_ monitor: PermissionMonitor) {
+        permissionMonitor = monitor
+        monitor.onTransition = { [weak self] transition in
+            self?.handlePermissionTransition(transition)
+        }
+        if !monitor.state.isAllGranted {
+            lastStatusMessage = monitor.state.statusSummary
+            syncCandidateInputStatusForPermissionState(monitor.state, snapshot: monitor.lastSnapshot)
+        }
+        notifySnapshot()
+    }
+
     /// 候補選択・クリック実行コーディネータを接続する。
     public func attachCandidateSelectionCoordinator(_ coordinator: CandidateSelectionCoordinator) {
         candidateSelectionCoordinator = coordinator
-        candidateInputStatus = coordinator.isRunning ? .running : .stopped
+        if let monitor = permissionMonitor, !monitor.state.isAllGranted {
+            syncCandidateInputStatusForPermissionState(monitor.state, snapshot: monitor.lastSnapshot)
+        } else {
+            candidateInputStatus = coordinator.isRunning ? .running : .stopped
+        }
         coordinator.onCandidateSelected = { [weak self] event in
             self?.onCandidateSelected?(event)
         }
         coordinator.onEventTapPermissionRevoked = { [weak self] in
             guard let self else { return }
+            if let monitor = self.permissionMonitor {
+                _ = monitor.reportEventTapRevoked()
+                return
+            }
             self.candidateSelectionCoordinator?.stop()
             self.stopCameraForPermissionRevocation()
             self.candidateInputStatus = .permissionRevoked
@@ -340,6 +400,15 @@ public final class GazePrototypeController {
     /// 権限付与後などにホットキー入力監視の開始を再試行する。
     @discardableResult
     public func retryCandidateInputStart() -> Bool {
+        if let monitor = permissionMonitor {
+            _ = monitor.refreshNow()
+            guard monitor.state.isAllGranted || monitor.state.isRevoked else {
+                notifySnapshot()
+                return false
+            }
+            attemptRecoveryFromPermissionIssue(monitor: monitor)
+            return candidateInputStatus == .running
+        }
         let started = startCandidateInputIfPossible()
         if started, isCameraStoppedByPermissionRevocation {
             isCameraStoppedByPermissionRevocation = false
@@ -352,26 +421,114 @@ public final class GazePrototypeController {
         return started
     }
 
+    /// 権限状態を手動で即座に再確認する。
+    public func refreshPermissions() {
+        guard let monitor = permissionMonitor else {
+            pipeline.refreshAuthorizationStatus()
+            notifySnapshot()
+            return
+        }
+        _ = monitor.refreshNow()
+        notifySnapshot()
+    }
+
+    /// 指定した権限の macOS システム設定ペインを開く。
+    @discardableResult
+    public func openSystemSettings(for permission: AppPermissionKind) -> Bool {
+        permissionMonitor?.openSystemSettings(for: permission) ?? false
+    }
+
+    /// 指定した権限の許可リクエスト（またはシステム設定オープン）を実行する。
+    public func requestPermission(_ permission: AppPermissionKind) async {
+        guard let monitor = permissionMonitor else { return }
+        _ = await monitor.requestPermission(permission)
+        notifySnapshot()
+    }
+
+    /// オンライン補正の連携状態とリセットハンドラを設定する（試作3向け連携フック）。
+    public func configureOnlineCalibration(
+        isEnabled: Bool,
+        hasOffset: Bool = false,
+        onReset: (() -> Void)? = nil
+    ) {
+        isOnlineCalibrationEnabled = isEnabled
+        hasOnlineCalibrationOffset = isEnabled && hasOffset
+        onResetOnlineCalibration = onReset
+        notifySnapshot()
+    }
+
+    /// オンライン補正の適用有無を更新する。
+    public func setHasOnlineCalibrationOffset(_ hasOffset: Bool) {
+        hasOnlineCalibrationOffset = isOnlineCalibrationEnabled && hasOffset
+        notifySnapshot()
+    }
+
+    /// オンライン補正オフセットをリセットする。
+    public func resetOnlineCalibration() {
+        guard isOnlineCalibrationEnabled, hasOnlineCalibrationOffset else { return }
+        onResetOnlineCalibration?()
+        hasOnlineCalibrationOffset = false
+        lastStatusMessage = "オンライン補正をリセットしました"
+        notifySnapshot()
+    }
+
     // MARK: - Lifecycle & Menu Actions
 
     /// カメラパイプラインを開始し、現在のカメラ×画面構成に一致するキャリブレーションを読み込む。
     public func start() {
+        isStarted = true
         isCameraStoppedByPermissionRevocation = false
         refreshDisplays()
-        pipeline.start()
+
+        if let monitor = permissionMonitor {
+            monitor.startMonitoring()
+            withPermissionTransitionGuard {
+                _ = monitor.refreshNow()
+            }
+            if !monitor.state.isAllGranted {
+                stopActiveFeaturesForPermissionIssue(state: monitor.state)
+                return
+            }
+        }
+
+        if !wasPausedByUserBeforePermissionStop {
+            pipeline.start()
+        }
         if let camera = pipeline.pipelineState.activeCamera {
             loadSavedCalibration(for: camera.id)
         }
-        _ = startCandidateInputIfPossible()
+        let startedInput = startCandidateInputIfPossible()
+        if let monitor = permissionMonitor {
+            if startedInput {
+                withPermissionTransitionGuard {
+                    _ = monitor.markEventTapStarted()
+                }
+            } else if !monitor.state.isAllGranted {
+                stopActiveFeaturesForPermissionIssue(state: monitor.state)
+                return
+            }
+        }
         syncOverlayPresentation()
         notifySnapshot()
     }
 
     /// 必要に応じてカメラ権限を要求したうえで開始する。
     public func startWithPermissionRequest() async {
+        isStarted = true
         isCameraStoppedByPermissionRevocation = false
         let requestGeneration = startRequestGeneration
         refreshDisplays()
+
+        if let monitor = permissionMonitor {
+            monitor.startMonitoring()
+            if monitor.lastSnapshot.camera == .notDetermined {
+                _ = await monitor.requestPermission(.camera)
+            }
+            guard requestGeneration == startRequestGeneration else { return }
+            start()
+            return
+        }
+
         await pipeline.startWithPermissionRequest()
         guard requestGeneration == startRequestGeneration else { return }
         if let camera = pipeline.pipelineState.activeCamera {
@@ -384,9 +541,12 @@ public final class GazePrototypeController {
 
     /// アプリ終了時などの完全停止。
     public func stop() {
+        isStarted = false
         startRequestGeneration &+= 1
         isCameraStoppedByPermissionRevocation = false
+        wasPausedByUserBeforePermissionStop = false
         pendingAction = nil
+        permissionMonitor?.stopMonitoring()
         if calibrationCoordinator.isRunning {
             calibrationCoordinator.cancel()
         }
@@ -407,16 +567,24 @@ public final class GazePrototypeController {
 
     /// カメラ処理を一時停止または再開する。
     public func togglePause() {
+        if let monitor = permissionMonitor, !monitor.state.isAllGranted {
+            lastStatusMessage = monitor.state.statusSummary
+            notifySnapshot()
+            return
+        }
         switch pipeline.pipelineState {
         case .pausedByUser:
+            wasPausedByUserBeforePermissionStop = false
             lastStatusMessage = "カメラを再開しています…"
             pipeline.resume()
         case .stopped:
+            wasPausedByUserBeforePermissionStop = false
             lastStatusMessage = "カメラを開始しています…"
             Task { [weak self] in
                 await self?.startWithPermissionRequest()
             }
         default:
+            wasPausedByUserBeforePermissionStop = true
             pendingAction = nil
             if calibrationCoordinator.isRunning {
                 calibrationCoordinator.cancel()
@@ -445,6 +613,12 @@ public final class GazePrototypeController {
 
     /// 9 点キャリブレーションを開始する。カメラ未稼働なら起動してから開始する。
     public func startCalibration() {
+        if let monitor = permissionMonitor, !monitor.state.isAllGranted {
+            pendingAction = nil
+            lastStatusMessage = monitor.state.statusSummary
+            notifySnapshot()
+            return
+        }
         if validationCoordinator.isRunning {
             validationCoordinator.cancel()
         }
@@ -467,6 +641,12 @@ public final class GazePrototypeController {
 
     /// 保存済みモデルに対して検証点ズレ測定を開始する。
     public func startValidation() {
+        if let monitor = permissionMonitor, !monitor.state.isAllGranted {
+            pendingAction = nil
+            lastStatusMessage = monitor.state.statusSummary
+            notifySnapshot()
+            return
+        }
         if calibrationCoordinator.isRunning {
             calibrationCoordinator.cancel()
         }
@@ -534,6 +714,140 @@ public final class GazePrototypeController {
     }
 
     // MARK: - Private Wiring
+
+    private func withPermissionTransitionGuard(_ body: () -> Void) {
+        let wasHandling = isHandlingPermissionTransition
+        isHandlingPermissionTransition = true
+        defer { isHandlingPermissionTransition = wasHandling }
+        body()
+    }
+
+    private func handlePermissionTransition(_ transition: PermissionTransition) {
+        guard !isHandlingPermissionTransition else { return }
+        guard let monitor = permissionMonitor else { return }
+
+        withPermissionTransitionGuard {
+            if transition.shouldStopActiveFeatures {
+                stopActiveFeaturesForPermissionIssue(state: transition.state)
+                return
+            }
+
+            if transition.shouldAttemptRecovery {
+                guard isStarted else {
+                    notifySnapshot()
+                    return
+                }
+                attemptRecoveryFromPermissionIssue(monitor: monitor)
+                return
+            }
+
+            if transition.didBecomeAllGranted {
+                if isStarted {
+                    attemptRecoveryFromPermissionIssue(monitor: monitor)
+                } else {
+                    lastStatusMessage = transition.state.statusSummary
+                    notifySnapshot()
+                }
+                return
+            }
+
+            if !transition.state.isAllGranted {
+                syncCandidateInputStatusForPermissionState(transition.state, snapshot: monitor.lastSnapshot)
+                lastStatusMessage = transition.state.statusSummary
+            }
+            notifySnapshot()
+        }
+    }
+
+    private func stopActiveFeaturesForPermissionIssue(state: PermissionOverallState) {
+        if pipeline.pipelineState == .pausedByUser {
+            wasPausedByUserBeforePermissionStop = true
+        }
+        candidateSelectionCoordinator?.stop()
+        stopCameraForPermissionRevocation()
+        if let monitor = permissionMonitor {
+            syncCandidateInputStatusForPermissionState(state, snapshot: monitor.lastSnapshot)
+        } else if candidateSelectionCoordinator != nil {
+            candidateInputStatus = state.isRevoked ? .permissionRevoked : .stopped
+        }
+        lastStatusMessage = state.statusSummary
+        notifySnapshot()
+    }
+
+    private func syncCandidateInputStatusForPermissionState(
+        _ state: PermissionOverallState,
+        snapshot: PermissionSnapshot
+    ) {
+        guard candidateSelectionCoordinator != nil else { return }
+        if state.isRevoked {
+            candidateInputStatus = .permissionRevoked
+            return
+        }
+        if !snapshot.isAccessibilityTrusted
+            || (snapshot.isInputMonitoringRequired && !snapshot.isInputMonitoringGranted)
+        {
+            candidateInputStatus = .permissionRequired(
+                EventTapPermissionStatus(
+                    isAccessibilityTrusted: snapshot.isAccessibilityTrusted,
+                    isListenEventAccessGranted: snapshot.isInputMonitoringGranted
+                )
+            )
+        } else {
+            candidateInputStatus = .stopped
+        }
+    }
+
+    private func attemptRecoveryFromPermissionIssue(monitor: PermissionMonitor) {
+        refreshDisplays()
+
+        if candidateSelectionCoordinator != nil {
+            let result = startCandidateInputReturningError()
+            switch result {
+            case .started:
+                _ = monitor.markEventTapStarted()
+            case .failed(let error):
+                _ = monitor.reportEventTapStartFailed(error)
+                if case .failedToCreateTap = error {
+                    _ = monitor.reportRecoveryAttemptFailed(
+                        requiresRestart: true,
+                        failedPermission: monitor.isInputMonitoringRequired ? .inputMonitoring : .accessibility
+                    )
+                }
+                stopActiveFeaturesForPermissionIssue(state: monitor.state)
+                return
+            case .disabled:
+                break
+            }
+        }
+
+        if wasPausedByUserBeforePermissionStop {
+            isCameraStoppedByPermissionRevocation = false
+            pipeline.refreshAuthorizationStatus()
+            lastStatusMessage = "権限が復帰しました（カメラは一時停止中）"
+        } else {
+            isCameraStoppedByPermissionRevocation = false
+            pipeline.refreshAuthorizationStatus()
+            if !pipeline.pipelineState.isRunning {
+                pipeline.start()
+            }
+            if let camera = pipeline.pipelineState.activeCamera {
+                loadSavedCalibration(for: camera.id)
+                lastStatusMessage = activeRecord != nil
+                    ? "リアルタイム視線推定中"
+                    : "未キャリブレーション（合わせ直しを実行してください）"
+            } else if case .unauthorized = pipeline.pipelineState {
+                _ = monitor.reportRecoveryAttemptFailed(
+                    requiresRestart: true,
+                    failedPermission: .camera
+                )
+                stopActiveFeaturesForPermissionIssue(state: monitor.state)
+                return
+            }
+        }
+
+        syncOverlayPresentation()
+        notifySnapshot()
+    }
 
     /// 権限取消時にカメラ推定を止める。ユーザーの一時停止はそのまま保つ。
     private func stopCameraForPermissionRevocation() {
@@ -640,6 +954,12 @@ public final class GazePrototypeController {
             gazeEstimator.resetFilter()
             latestGazeSnapshot = nil
             lastStatusMessage = "カメラ権限が許可されていません"
+            if let monitor = permissionMonitor, !isHandlingPermissionTransition {
+                _ = monitor.refreshNow()
+                if !monitor.state.isAllGranted {
+                    return
+                }
+            }
         case .noCamera:
             candidateSelectionCoordinator?.cancelSession()
             gazeEstimator.resetFilter()
@@ -650,6 +970,12 @@ public final class GazePrototypeController {
             gazeEstimator.resetFilter()
             latestGazeSnapshot = nil
             lastStatusMessage = "カメラエラー: \(message)"
+            if let monitor = permissionMonitor, !isHandlingPermissionTransition {
+                _ = monitor.refreshNow()
+                if !monitor.state.isAllGranted {
+                    return
+                }
+            }
         case .stopped:
             candidateSelectionCoordinator?.cancelSession()
             gazeEstimator.resetFilter()
@@ -951,19 +1277,25 @@ public final class GazePrototypeController {
         }
     }
 
-    private func startCandidateInputIfPossible() -> Bool {
+    private enum CandidateInputStartResult {
+        case disabled
+        case started
+        case failed(EventTapStartError)
+    }
+
+    private func startCandidateInputReturningError() -> CandidateInputStartResult {
         guard let coordinator = candidateSelectionCoordinator else {
             candidateInputStatus = .disabled
-            return false
+            return .disabled
         }
         if coordinator.isRunning {
             candidateInputStatus = .running
-            return true
+            return .started
         }
         do {
             try coordinator.start()
             candidateInputStatus = .running
-            return true
+            return .started
         } catch let error as EventTapStartError {
             switch error {
             case .permissionDenied(let status):
@@ -971,9 +1303,25 @@ public final class GazePrototypeController {
             case .failedToCreateTap:
                 candidateInputStatus = .failed
             }
-            return false
+            return .failed(error)
         } catch {
             candidateInputStatus = .failed
+            return .failed(.failedToCreateTap)
+        }
+    }
+
+    private func startCandidateInputIfPossible() -> Bool {
+        switch startCandidateInputReturningError() {
+        case .disabled:
+            return false
+        case .started:
+            return true
+        case .failed(let error):
+            if let monitor = permissionMonitor {
+                withPermissionTransitionGuard {
+                    _ = monitor.reportEventTapStartFailed(error)
+                }
+            }
             return false
         }
     }
