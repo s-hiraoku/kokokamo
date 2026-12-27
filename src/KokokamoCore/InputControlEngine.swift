@@ -193,6 +193,7 @@ public final class InputControlEngine: @unchecked Sendable {
             case .tapDisabledByTimeout, .tapDisabledByUserInput:
                 decision = stateMachine.handle(event)
             default:
+                stateMachine.trackHeldKey(event)
                 decision = .passThrough
             }
         } else {

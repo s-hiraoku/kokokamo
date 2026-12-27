@@ -810,6 +810,11 @@ final class SettingsIntegrationTests: XCTestCase {
         harness.viewModel.openSystemSettingsLoginItems()
         XCTAssertEqual(harness.loginItemManager.openSettingsCalls, 1)
 
+        // 承認待ちの登録は、承認せずに取り下げられる
+        harness.viewModel.setLaunchAtLogin(false)
+        XCTAssertEqual(harness.loginItemManager.unregisterCalls, 2)
+        XCTAssertEqual(harness.viewModel.loginItemStatus, .notRegistered)
+
         // register() 失敗時はエラーを表示し、実際のシステム状態（false）と一致したままにする
         harness.loginItemManager.status = .notRegistered
         harness.loginItemManager.registerError = SampleError.registrationDenied

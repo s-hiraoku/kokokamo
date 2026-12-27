@@ -196,8 +196,19 @@ public struct InputControlStateMachine: Sendable {
     mutating func resetPendingModifierState() {
         pendingSingleModifierTap = nil
         consumedModifierKeyCode = nil
-        heldKeyCodes = []
         pressedModifierKeys = []
+    }
+
+    /// イベント処理の一時停止中も、通常キーの押下・離上だけは追跡する。
+    mutating func trackHeldKey(_ event: InputEvent) {
+        switch event {
+        case let .keyDown(keyCode, _, _, _):
+            heldKeyCodes.insert(keyCode)
+        case let .keyUp(keyCode, _, _):
+            heldKeyCodes.remove(keyCode)
+        default:
+            break
+        }
     }
 
     /// 単一イベントを処理し、イベント消費有無と上位アクションを返す。

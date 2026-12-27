@@ -437,6 +437,11 @@ struct SettingsView: View {
                         viewModel.openSystemSettingsLoginItems()
                     }
                     .controlSize(.small)
+                    // 承認待ちはトグルがオフのため、登録を取り下げる操作を別に用意する。
+                    Button("登録を解除") {
+                        viewModel.setLaunchAtLogin(false)
+                    }
+                    .controlSize(.small)
                 }
             }
 

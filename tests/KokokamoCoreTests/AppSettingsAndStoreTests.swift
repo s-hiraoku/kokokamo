@@ -111,6 +111,16 @@ final class AppSettingsAndStoreTests: XCTestCase {
         XCTAssertEqual(try store.load(), valid)
     }
 
+    func testInMemoryStoreRejectsInvalidInitialSettingsOnLoad() {
+        let store = InMemoryAppSettingsStore(initialSettings: AppSettings(maxCandidatesPerPage: 3))
+
+        XCTAssertThrowsError(try store.load()) { error in
+            guard case AppSettingsStoreError.validationFailed = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+    }
+
     func testStoreRejectsCorruptedJSONAndUnsupportedSchemaVersion() throws {
         let key = UserDefaultsAppSettingsStore.defaultKey
         let store = UserDefaultsAppSettingsStore(userDefaults: userDefaults, key: key)

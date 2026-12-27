@@ -62,6 +62,11 @@ final class SettingsWindowController: NSObject, SettingsWindowPresenting, NSWind
         }
     }
 
+    /// 別ウィンドウ・別アプリへ移るとローカルモニタがキーを受け取れないため、記録を取り消して入力監視を再開する。
+    func windowDidResignKey(_ notification: Notification) {
+        viewModel.cancelHotkeyRecording()
+    }
+
     func windowWillClose(_ notification: Notification) {
         viewModel.cancelHotkeyRecording()
         removeLocalKeyMonitor()

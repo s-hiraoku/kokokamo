@@ -118,7 +118,14 @@ public final class InMemoryAppSettingsStore: AppSettingsStoring, @unchecked Send
     }
 
     public func load() throws -> AppSettings {
-        lock.withLock { stored }
+        try lock.withLock {
+            switch AppSettingsValidator.validate(stored) {
+            case .success(let normalized):
+                return normalized
+            case .failure(let failure):
+                throw AppSettingsStoreError.validationFailed(failure.errors)
+            }
+        }
     }
 
     public func save(_ settings: AppSettings) throws {
