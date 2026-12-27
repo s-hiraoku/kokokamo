@@ -104,7 +104,7 @@ codesign -dv --verbose=2 dist/kokokamo.app
 3. 「＋」ボタンで新しくビルドした `dist/kokokamo.app` を追加し、スイッチをオンにする。
 4. アプリを再起動するか、メニューバーから **ホットキー監視を再開** を選ぶ。
 
-権限キャッシュをコマンドでまとめて初期化することもできます。
+権限キャッシュをコマンドでまとめて初期化することもできます。`--bundle-id` を指定してビルドした場合は、3 つのコマンドすべての `com.kokokamo.app` を指定した ID に置き換えてください。
 
 ```bash
 tccutil reset Accessibility com.kokokamo.app
