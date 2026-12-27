@@ -207,14 +207,16 @@ public struct PermissionOnboardingFlow: Equatable, Sendable {
                 step: .completed,
                 stepNumber: total,
                 totalSteps: total,
-                title: "権限の準備が完了しました",
-                explanation: "必要な権限がすべて許可されました。メニューバーの「ここかも」から合わせ直しや一時停止、設定をいつでも操作できます。",
+                title: requiresRestartHint ? "アプリの再起動が必要な場合があります" : "権限の準備が完了しました",
+                explanation: requiresRestartHint
+                    ? "必要な権限は許可されていますが、機能はまだ復帰していません。"
+                    : "必要な権限がすべて許可されました。メニューバーの「ここかも」から合わせ直しや一時停止、設定をいつでも操作できます。",
                 statusText: "すべての必須権限が許可済みです",
                 isCurrentPermissionGranted: true,
                 primaryAction: .finish,
                 primaryButtonTitle: "始める",
                 systemSettingsPermission: nil,
-                restartHint: nil,
+                restartHint: requiresRestartHint ? Self.restartHintText : nil,
                 canGoBack: false
             )
 
@@ -224,7 +226,7 @@ public struct PermissionOnboardingFlow: Equatable, Sendable {
             let (primaryAction, primaryTitle) = Self.primaryButton(for: kind, snapshot: snapshot)
             let statusText = Self.statusText(for: kind, snapshot: snapshot)
             let restartHint: String? = (requiresRestartHint || kind == .inputMonitoring)
-                ? "システム設定で許可しても反映されない場合は、macOS の仕様によりアプリの再起動が必要です。"
+                ? Self.restartHintText
                 : nil
 
             return OnboardingStepPresentation(
@@ -243,6 +245,9 @@ public struct PermissionOnboardingFlow: Equatable, Sendable {
             )
         }
     }
+
+    private static let restartHintText =
+        "システム設定で許可しても反映されない場合は、macOS の仕様によりアプリの再起動が必要です。"
 
     private func nextMissingPermission(after kind: AppPermissionKind) -> AppPermissionKind? {
         let steps = orderedPermissions

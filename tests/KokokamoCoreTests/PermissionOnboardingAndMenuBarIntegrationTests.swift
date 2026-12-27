@@ -876,6 +876,13 @@ final class PermissionOnboardingAndMenuBarIntegrationTests: XCTestCase {
         XCTAssertTrue(harness.controller.snapshot.permissionState.isRevoked)
         XCTAssertNotNil(harness.controller.snapshot.menuBarPresentation.permissionRestartHint)
 
+        // 復帰失敗中に開いた案内は、完了ステップでも再起動案内を維持する
+        harness.shellCoordinator.openOnboarding()
+        let failedRecovery = try XCTUnwrap(harness.onboardingPresenter.latestFlow?.presentation)
+        XCTAssertEqual(failedRecovery.step, .completed)
+        XCTAssertNotNil(failedRecovery.restartHint)
+        XCTAssertNotEqual(failedRecovery.title, "権限の準備が完了しました")
+
         // 再起動不要または再試行可能になったら復帰する
         harness.tapManager.startError = nil
         harness.pollDriver.firePoll()
@@ -883,6 +890,44 @@ final class PermissionOnboardingAndMenuBarIntegrationTests: XCTestCase {
         XCTAssertEqual(harness.controller.snapshot.permissionState, .allGranted)
         XCTAssertTrue(harness.pipeline.pipelineState.isRunning)
         XCTAssertTrue(harness.tapManager.isRunning)
+
+        harness.controller.stop()
+    }
+
+    func testResumeForCalibrationClearsUserPauseBeforePermissionRecovery() throws {
+        try assertResumeClearsUserPause { $0.startCalibration() }
+    }
+
+    func testResumeForValidationClearsUserPauseBeforePermissionRecovery() throws {
+        try assertResumeClearsUserPause { $0.startValidation() }
+    }
+
+    private func assertResumeClearsUserPause(
+        resumingWith action: (GazePrototypeController) -> Void
+    ) throws {
+        let harness = try makeHarness(
+            cameraAuth: .authorized,
+            isAccessibilityTrusted: true,
+            calibrated: true,
+            hasCompletedOnboarding: true
+        )
+        harness.shellCoordinator.handleApplicationDidFinishLaunching()
+
+        harness.controller.togglePause()
+        XCTAssertEqual(harness.pipeline.pipelineState, .pausedByUser)
+
+        // キャリブレーション／検証の開始で撮影が再開する
+        action(harness.controller)
+        XCTAssertTrue(harness.pipeline.pipelineState.isRunning)
+
+        harness.provider.isAccessibilityTrusted = false
+        harness.pollDriver.firePoll()
+        XCTAssertFalse(harness.pipeline.pipelineState.isRunning)
+
+        // 取消直前は稼働中だったので、権限復帰後はカメラも再開する
+        harness.provider.isAccessibilityTrusted = true
+        harness.pollDriver.firePoll()
+        XCTAssertTrue(harness.pipeline.pipelineState.isRunning)
 
         harness.controller.stop()
     }

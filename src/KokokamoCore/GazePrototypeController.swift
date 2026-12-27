@@ -1060,6 +1060,8 @@ public final class GazePrototypeController {
                 beginValidation(for: camera.id)
             }
         case .pausedByUser:
+            // 明示的な再開なので、権限復帰時に参照する一時停止の記録も解除する。
+            wasPausedByUserBeforePermissionStop = false
             pendingAction = action
             lastStatusMessage = preparingMessage
             notifySnapshot()
