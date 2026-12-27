@@ -221,7 +221,7 @@ final class AppBundlePackagingTests: XCTestCase {
                 "--binary", stubBinary.path,
                 "--no-sign",
                 "--output", appURL.path,
-                "--version", "0.1.0&<dev>",
+                "--version", "0.1.0&<dev>\"'",
             ],
             currentDirectory: root
         )
@@ -231,7 +231,72 @@ final class AppBundlePackagingTests: XCTestCase {
         let plist = try XCTUnwrap(
             try PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any]
         )
-        XCTAssertEqual(plist["CFBundleShortVersionString"] as? String, "0.1.0&<dev>")
+        XCTAssertEqual(plist["CFBundleShortVersionString"] as? String, "0.1.0&<dev>\"'")
+    }
+
+    func testBuildAppScriptRejectsOptionNameAsOptionValue() throws {
+        let root = repoRootURL()
+        let scriptURL = root.appendingPathComponent("scripts/build-app.sh")
+        let tempDir = try makeTemporaryDirectory()
+        let stubBinary = try makeStubExecutable(in: tempDir)
+        let appURL = tempDir.appendingPathComponent("kokokamo.app", isDirectory: true)
+
+        for flag in ["--bundle-id", "--version", "--build-number"] {
+            let result = try runProcess(
+                executable: scriptURL.path,
+                arguments: [
+                    "--binary", stubBinary.path,
+                    "--output", appURL.path,
+                    flag, "--no-sign",
+                ],
+                currentDirectory: root
+            )
+            XCTAssertNotEqual(result.status, 0, "\(flag) accepted an option name as its value")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: appURL.path))
+        }
+    }
+
+    func testBuildAppScriptRestoresExistingBundleWhenReplacementFails() throws {
+        let root = repoRootURL()
+        let scriptURL = root.appendingPathComponent("scripts/build-app.sh")
+        let tempDir = try makeTemporaryDirectory()
+        let stubBinary = try makeStubExecutable(in: tempDir)
+        let outputDir = tempDir.appendingPathComponent("out", isDirectory: true)
+        let appURL = outputDir.appendingPathComponent("kokokamo.app", isDirectory: true)
+        let marker = appURL.appendingPathComponent("previous.txt")
+        try FileManager.default.createDirectory(at: appURL, withIntermediateDirectories: true)
+        try "previous".write(to: marker, atomically: true, encoding: .utf8)
+
+        // Shadow `mv` so that only moving the staged bundle into place fails.
+        let shimDir = tempDir.appendingPathComponent("shim", isDirectory: true)
+        try FileManager.default.createDirectory(at: shimDir, withIntermediateDirectories: true)
+        let shim = shimDir.appendingPathComponent("mv")
+        try """
+        #!/bin/sh
+        case "$1" in *.kokokamo-bundle.*) exit 1 ;; esac
+        exec /bin/mv "$@"
+
+        """.write(to: shim, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: shim.path)
+
+        let result = try runProcess(
+            executable: "/usr/bin/env",
+            arguments: [
+                "PATH=\(shimDir.path):/usr/bin:/bin",
+                scriptURL.path,
+                "--binary", stubBinary.path,
+                "--no-sign",
+                "--output", appURL.path,
+            ],
+            currentDirectory: root
+        )
+
+        XCTAssertNotEqual(result.status, 0)
+        XCTAssertEqual(try String(contentsOf: marker, encoding: .utf8), "previous")
+        XCTAssertEqual(
+            try FileManager.default.contentsOfDirectory(atPath: outputDir.path),
+            ["kokokamo.app"]
+        )
     }
 
     func testLicenseAndReadmeCoverRequiredDistributionAndPermissionGuidance() throws {

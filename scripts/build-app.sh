@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Bash 5.2+ expands '&' in ${var//pattern/replacement} to the matched text, which
+# breaks xml_escape. Older Bash (including macOS /bin/bash) has no such option.
+shopt -u patsub_replacement 2>/dev/null || true
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
@@ -52,8 +56,9 @@ die() {
 
 require_value() {
   local flag="$1"
-  if [[ $# -lt 2 || -z "$2" ]]; then
-    die "Option ${flag} requires a non-empty value."
+  # A lone "-" is valid (ad-hoc --sign-identity); anything else starting with "-" is an option.
+  if [[ $# -lt 2 || -z "$2" || "$2" == -?* ]]; then
+    die "Option ${flag} requires a non-empty value that is not another option."
   fi
 }
 
@@ -166,7 +171,21 @@ OUTPUT_PARENT="$(dirname "${OUTPUT_APP}")"
 mkdir -p "${OUTPUT_PARENT}"
 
 STAGING_DIR="$(mktemp -d "${OUTPUT_PARENT}/.kokokamo-bundle.XXXXXX")"
+BACKUP_DIR=""
 cleanup() {
+  # Restore the previous bundle if the new one never reached OUTPUT_APP.
+  # BACKUP_DIR is only removed once empty, so a failed restore loses nothing.
+  if [[ -n "${BACKUP_DIR}" ]]; then
+    local backup_app="${BACKUP_DIR}/${OUTPUT_BASENAME}"
+    if [[ -e "${backup_app}" || -L "${backup_app}" ]]; then
+      if [[ ! -e "${OUTPUT_APP}" && ! -L "${OUTPUT_APP}" ]] && mv "${backup_app}" "${OUTPUT_APP}"; then
+        echo "Restored previous app bundle: ${OUTPUT_APP}" >&2
+      else
+        echo "Warning: previous app bundle kept at: ${backup_app}" >&2
+      fi
+    fi
+    rmdir "${BACKUP_DIR}" 2>/dev/null || true
+  fi
   rm -rf "${STAGING_DIR}"
 }
 trap cleanup EXIT
@@ -247,7 +266,15 @@ if [[ "${DO_SIGN}" -eq 1 ]]; then
   fi
 fi
 
-rm -rf "${OUTPUT_APP}"
+if [[ -e "${OUTPUT_APP}" || -L "${OUTPUT_APP}" ]]; then
+  BACKUP_DIR="$(mktemp -d "${OUTPUT_PARENT}/.kokokamo-backup.XXXXXX")"
+  mv "${OUTPUT_APP}" "${BACKUP_DIR}/${OUTPUT_BASENAME}"
+fi
 mv "${STAGED_APP}" "${OUTPUT_APP}"
+
+if [[ -n "${BACKUP_DIR}" ]]; then
+  rm -rf "${BACKUP_DIR}" || echo "Warning: could not remove old app bundle backup: ${BACKUP_DIR}" >&2
+  BACKUP_DIR=""
+fi
 
 echo "Created app bundle: ${OUTPUT_APP}"
