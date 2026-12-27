@@ -337,6 +337,26 @@ final class InputControlStateMachineTests: XCTestCase {
         XCTAssertFalse(machine.isCandidateModeActive)
     }
 
+    func testHotkeyRepressSpanningSearchCompletionClosesCandidatesAndPassesRelease() {
+        var machine = InputControlStateMachine()
+        machine.beginPendingSearch()
+
+        let press = machine.handle(.flagsChanged(
+            keyCode: .rightOption,
+            modifiers: [.option],
+            deviceFlags: ModifierKey.rightOption.deviceFlagMask,
+            timestamp: 1.0
+        ))
+        XCTAssertEqual(press.disposition, .passThrough)
+
+        machine.activateCandidateMode(bindings: pageOneBindings)
+
+        let release = machine.handle(.flagsChanged(keyCode: .rightOption, modifiers: [], timestamp: 1.1))
+        XCTAssertEqual(release.disposition, .passThrough)
+        XCTAssertEqual(release.actions, [.closeCandidates(.hotkey)])
+        XCTAssertFalse(machine.isCandidateModeActive)
+    }
+
     func testReservedKeysInBindingsAreIgnored() {
         var machine = InputControlStateMachine()
         machine.activateCandidateMode(bindings: [

@@ -7,6 +7,16 @@ public enum PrototypeActivity: Equatable, Sendable {
     case validating
 }
 
+/// ホットキー入力監視・候補選択機能の稼働状態。
+public enum CandidateInputStatus: Equatable, Sendable {
+    case disabled
+    case stopped
+    case running
+    case permissionRequired(EventTapPermissionStatus)
+    case permissionRevoked
+    case failed
+}
+
 /// メニューバー UI 描画用の状態スナップショット。
 public struct PrototypeStatusSnapshot: Equatable, Sendable {
     public let pipelineState: CapturePipelineState
@@ -20,6 +30,7 @@ public struct PrototypeStatusSnapshot: Equatable, Sendable {
     public let activeRecord: CalibrationRecord?
     public let lastValidationReport: GazeValidationReport?
     public let statusMessage: String
+    public let candidateInputStatus: CandidateInputStatus
 
     public init(
         pipelineState: CapturePipelineState,
@@ -32,7 +43,8 @@ public struct PrototypeStatusSnapshot: Equatable, Sendable {
         canStartValidation: Bool,
         activeRecord: CalibrationRecord?,
         lastValidationReport: GazeValidationReport?,
-        statusMessage: String
+        statusMessage: String,
+        candidateInputStatus: CandidateInputStatus = .disabled
     ) {
         self.pipelineState = pipelineState
         self.activity = activity
@@ -45,6 +57,7 @@ public struct PrototypeStatusSnapshot: Equatable, Sendable {
         self.activeRecord = activeRecord
         self.lastValidationReport = lastValidationReport
         self.statusMessage = statusMessage
+        self.candidateInputStatus = candidateInputStatus
     }
 
     /// メニューバー上のカメラ稼働状態表示文字列。
@@ -105,6 +118,40 @@ public struct PrototypeStatusSnapshot: Equatable, Sendable {
             return "カメラを一時停止"
         }
     }
+
+    /// メニューバー上のホットキー・候補クリック稼働状態文字列。
+    public var candidateInputStatusTitle: String {
+        switch candidateInputStatus {
+        case .disabled:
+            return "ホットキー: 無効"
+        case .stopped:
+            return "ホットキー: 停止中"
+        case .running:
+            return "ホットキー: 稼働中（右 Option 単押し）"
+        case .permissionRequired(let status):
+            if !status.isAccessibilityTrusted && !status.isListenEventAccessGranted {
+                return "ホットキー: アクセシビリティ・入力監視権限が必要です"
+            }
+            if !status.isAccessibilityTrusted {
+                return "ホットキー: アクセシビリティ権限が必要です"
+            }
+            return "ホットキー: 入力監視権限が必要です"
+        case .permissionRevoked:
+            return "ホットキー: 権限が取り消されました（再開してください）"
+        case .failed:
+            return "ホットキー: イベント監視を開始できませんでした"
+        }
+    }
+
+    /// ホットキー監視の再試行メニューを有効にすべきか。
+    public var canRetryCandidateInput: Bool {
+        switch candidateInputStatus {
+        case .permissionRequired, .permissionRevoked, .failed, .stopped:
+            return true
+        case .disabled, .running:
+            return false
+        }
+    }
 }
 
 /// 試作1の全機能（常時視線推定＋リアルタイムオーバーレイ、9点キャリブレーション、
@@ -127,9 +174,14 @@ public final class GazePrototypeController {
     public private(set) var lastValidationReport: GazeValidationReport?
     public private(set) var currentDisplays: [DisplayInfo] = []
     public private(set) var lastStatusMessage: String = "待機中"
+    public private(set) var candidateSelectionCoordinator: CandidateSelectionCoordinator?
+    public private(set) var candidateInputStatus: CandidateInputStatus = .disabled
+    public private(set) var latestGazeSnapshot: GazeSnapshot?
 
     public var onSnapshotChange: ((PrototypeStatusSnapshot) -> Void)?
     public var onValidationReport: ((GazeValidationReport) -> Void)?
+    /// 候補選択・クリック完了イベントの転送フック（試作3のオンライン補正で利用）。
+    public var onCandidateSelected: ((CandidateSelectionEvent) -> Void)?
 
     private let displayProvider: any DisplayProviding
     private let store: any CalibrationStoring
@@ -139,6 +191,28 @@ public final class GazePrototypeController {
     private var headOnlyModel: GazeEstimationModel?
     private var headAndPupilModel: GazeEstimationModel?
     private var pendingAction: PendingAction?
+    /// 開始要求の世代。`stop()` より前に権限応答を待っていた要求を無効化する。
+    private var startRequestGeneration: UInt64 = 0
+    /// 入力監視の権限取消でカメラを停止したか。監視の再試行に成功したらカメラも再開する。
+    private var isCameraStoppedByPermissionRevocation = false
+
+    /// ホットキー押下時点での視線推定スナップショット取得可否。
+    public var currentGazeSnapshotAvailability: GazeSnapshotAvailability {
+        guard pipeline.pipelineState.isRunning, activity == .idle else {
+            return .cameraUnavailable
+        }
+        guard activeRecord != nil, gazeEstimator.model != nil else {
+            return .uncalibrated
+        }
+        guard let latestGazeSnapshot else {
+            return .noFace
+        }
+        return .available(latestGazeSnapshot)
+    }
+
+    public var gazeOverlayWindowIDs: Set<UInt32> {
+        gazeOverlay.windowIDs
+    }
 
     public var activity: PrototypeActivity {
         if calibrationCoordinator.isRunning {
@@ -162,7 +236,8 @@ public final class GazePrototypeController {
             canStartValidation: activeRecord != nil && headOnlyModel != nil,
             activeRecord: activeRecord,
             lastValidationReport: lastValidationReport,
-            statusMessage: lastStatusMessage
+            statusMessage: lastStatusMessage,
+            candidateInputStatus: candidateInputStatus
         )
     }
 
@@ -194,7 +269,11 @@ public final class GazePrototypeController {
 
     public static func makeSystemDefault(
         store: any CalibrationStoring = JSONCalibrationStore.makeDefault(),
-        autoValidateAfterCalibration: Bool = true
+        autoValidateAfterCalibration: Bool = true,
+        enableCandidateSelection: Bool = true,
+        candidateConfiguration: CandidateSessionConfiguration = CandidateSessionConfiguration(
+            excludedOwnerPIDs: [ProcessInfo.processInfo.processIdentifier]
+        )
     ) -> GazePrototypeController {
         let displayProvider = SystemDisplayProvider()
         let pipeline = FaceCapturePipeline.makeSystemDefault()
@@ -209,7 +288,7 @@ public final class GazePrototypeController {
             overlayPresenter: CalibrationOverlayWindowController(purpose: .validation)
         )
         let gazeOverlay = GazeOverlayWindowController()
-        return GazePrototypeController(
+        let controller = GazePrototypeController(
             pipeline: pipeline,
             displayProvider: displayProvider,
             store: store,
@@ -218,34 +297,95 @@ public final class GazePrototypeController {
             gazeOverlay: gazeOverlay,
             autoValidateAfterCalibration: autoValidateAfterCalibration
         )
+
+        if enableCandidateSelection {
+            let candidateCoordinator = CandidateSelectionCoordinator(
+                inputEngine: InputControlEngine.makeSystemDefault(),
+                searchEngine: UIElementSearchEngine.makeSystemDefault(),
+                displayProvider: displayProvider,
+                overlayPresenter: CandidateOverlayWindowController(),
+                clickExecutor: CGEventMouseClickExecutor(),
+                gazeSnapshotProvider: { [weak controller] in
+                    controller?.currentGazeSnapshotAvailability ?? .cameraUnavailable
+                },
+                excludedWindowIDsProvider: { [weak controller] in
+                    controller?.gazeOverlayWindowIDs ?? []
+                },
+                configuration: candidateConfiguration
+            )
+            controller.attachCandidateSelectionCoordinator(candidateCoordinator)
+        }
+
+        return controller
+    }
+
+    /// 候補選択・クリック実行コーディネータを接続する。
+    public func attachCandidateSelectionCoordinator(_ coordinator: CandidateSelectionCoordinator) {
+        candidateSelectionCoordinator = coordinator
+        candidateInputStatus = coordinator.isRunning ? .running : .stopped
+        coordinator.onCandidateSelected = { [weak self] event in
+            self?.onCandidateSelected?(event)
+        }
+        coordinator.onEventTapPermissionRevoked = { [weak self] in
+            guard let self else { return }
+            self.candidateSelectionCoordinator?.stop()
+            self.stopCameraForPermissionRevocation()
+            self.candidateInputStatus = .permissionRevoked
+            self.lastStatusMessage = "アクセシビリティ／入力監視権限が取り消されたためホットキー監視を停止しました"
+            self.notifySnapshot()
+        }
+        notifySnapshot()
+    }
+
+    /// 権限付与後などにホットキー入力監視の開始を再試行する。
+    @discardableResult
+    public func retryCandidateInputStart() -> Bool {
+        let started = startCandidateInputIfPossible()
+        if started, isCameraStoppedByPermissionRevocation {
+            isCameraStoppedByPermissionRevocation = false
+            if pipeline.pipelineState == .stopped {
+                pipeline.start()
+                syncOverlayPresentation()
+            }
+        }
+        notifySnapshot()
+        return started
     }
 
     // MARK: - Lifecycle & Menu Actions
 
     /// カメラパイプラインを開始し、現在のカメラ×画面構成に一致するキャリブレーションを読み込む。
     public func start() {
+        isCameraStoppedByPermissionRevocation = false
         refreshDisplays()
         pipeline.start()
         if let camera = pipeline.pipelineState.activeCamera {
             loadSavedCalibration(for: camera.id)
         }
+        _ = startCandidateInputIfPossible()
         syncOverlayPresentation()
         notifySnapshot()
     }
 
     /// 必要に応じてカメラ権限を要求したうえで開始する。
     public func startWithPermissionRequest() async {
+        isCameraStoppedByPermissionRevocation = false
+        let requestGeneration = startRequestGeneration
         refreshDisplays()
         await pipeline.startWithPermissionRequest()
+        guard requestGeneration == startRequestGeneration else { return }
         if let camera = pipeline.pipelineState.activeCamera {
             loadSavedCalibration(for: camera.id)
         }
+        _ = startCandidateInputIfPossible()
         syncOverlayPresentation()
         notifySnapshot()
     }
 
     /// アプリ終了時などの完全停止。
     public func stop() {
+        startRequestGeneration &+= 1
+        isCameraStoppedByPermissionRevocation = false
         pendingAction = nil
         if calibrationCoordinator.isRunning {
             calibrationCoordinator.cancel()
@@ -253,9 +393,14 @@ public final class GazePrototypeController {
         if validationCoordinator.isRunning {
             validationCoordinator.cancel()
         }
+        candidateSelectionCoordinator?.stop()
+        if candidateSelectionCoordinator != nil {
+            candidateInputStatus = .stopped
+        }
         gazeOverlay.dismiss()
         pipeline.stop()
         gazeEstimator.resetFilter()
+        latestGazeSnapshot = nil
         lastStatusMessage = "停止中"
         notifySnapshot()
     }
@@ -279,8 +424,10 @@ public final class GazePrototypeController {
             if validationCoordinator.isRunning {
                 validationCoordinator.cancel()
             }
+            candidateSelectionCoordinator?.cancelSession()
             gazeOverlay.dismiss()
             gazeEstimator.resetFilter()
+            latestGazeSnapshot = nil
             lastStatusMessage = "一時停止中"
             pipeline.pause()
         }
@@ -355,9 +502,6 @@ public final class GazePrototypeController {
     /// リアルタイム視線点オーバーレイ表示の ON / OFF を切り替える。
     public func setOverlayEnabled(_ enabled: Bool) {
         isOverlayEnabled = enabled
-        if !enabled {
-            gazeEstimator.resetFilter()
-        }
         syncOverlayPresentation()
         notifySnapshot()
     }
@@ -369,6 +513,7 @@ public final class GazePrototypeController {
 
     /// ディスプレイ構成変更通知を受け取り、保存済みキャリブレーションを再照合しオーバーレイを再配置する。
     public func handleDisplayConfigurationChanged() {
+        candidateSelectionCoordinator?.cancelSession()
         if calibrationCoordinator.isRunning {
             calibrationCoordinator.cancel()
         }
@@ -389,6 +534,25 @@ public final class GazePrototypeController {
     }
 
     // MARK: - Private Wiring
+
+    /// 権限取消時にカメラ推定を止める。ユーザーの一時停止はそのまま保つ。
+    private func stopCameraForPermissionRevocation() {
+        startRequestGeneration &+= 1
+        pendingAction = nil
+        if calibrationCoordinator.isRunning {
+            calibrationCoordinator.cancel()
+        }
+        if validationCoordinator.isRunning {
+            validationCoordinator.cancel()
+        }
+        if pipeline.pipelineState != .pausedByUser {
+            isCameraStoppedByPermissionRevocation = pipeline.pipelineState != .stopped
+            pipeline.stop()
+        }
+        gazeOverlay.dismiss()
+        gazeEstimator.resetFilter()
+        latestGazeSnapshot = nil
+    }
 
     private func bindCallbacks() {
         pipeline.onTrackingStateChange = { [weak self] trackingState in
@@ -462,22 +626,34 @@ public final class GazePrototypeController {
                     : "未キャリブレーション（合わせ直しを実行してください）"
             }
         case .pausedByUser:
+            candidateSelectionCoordinator?.cancelSession()
             gazeEstimator.resetFilter()
+            latestGazeSnapshot = nil
             lastStatusMessage = "一時停止中"
         case .suspended:
+            candidateSelectionCoordinator?.cancelSession()
             gazeEstimator.resetFilter()
+            latestGazeSnapshot = nil
             lastStatusMessage = "スリープ／画面ロックにより停止中"
         case .unauthorized:
+            candidateSelectionCoordinator?.cancelSession()
             gazeEstimator.resetFilter()
+            latestGazeSnapshot = nil
             lastStatusMessage = "カメラ権限が許可されていません"
         case .noCamera:
+            candidateSelectionCoordinator?.cancelSession()
             gazeEstimator.resetFilter()
+            latestGazeSnapshot = nil
             lastStatusMessage = "カメラが見つかりません"
         case .failed(let message):
+            candidateSelectionCoordinator?.cancelSession()
             gazeEstimator.resetFilter()
+            latestGazeSnapshot = nil
             lastStatusMessage = "カメラエラー: \(message)"
         case .stopped:
+            candidateSelectionCoordinator?.cancelSession()
             gazeEstimator.resetFilter()
+            latestGazeSnapshot = nil
             lastStatusMessage = "停止中"
         }
 
@@ -494,36 +670,55 @@ public final class GazePrototypeController {
             validationCoordinator.ingest(trackingState: trackingState)
             return
         }
-        guard pipeline.pipelineState.isRunning, isOverlayEnabled else { return }
-        ensureOverlayPresented()
+        guard pipeline.pipelineState.isRunning else { return }
 
-        guard activeRecord != nil, gazeEstimator.model != nil else {
-            gazeOverlay.render(state: .uncalibrated)
+        guard activeRecord != nil, let activeModel = gazeEstimator.model else {
+            latestGazeSnapshot = nil
+            if isOverlayEnabled {
+                ensureOverlayPresented()
+                gazeOverlay.render(state: .uncalibrated)
+            }
             return
         }
 
-        let effectiveMode = gazeEstimator.model?.mode ?? selectedModelMode
+        let effectiveMode = activeModel.mode
+        let errorMargin = activeRecord?.metadata.recommendedSearchErrorMargin(for: effectiveMode)
         if let output = gazeEstimator.process(trackingState) {
-            let radius = GazeOverlayLayout.guideRadius(
-                for: output.smoothedPoint,
-                in: currentDisplays,
-                validationErrorMargin: activeRecord?.metadata.recommendedSearchErrorMargin(for: effectiveMode)
+            latestGazeSnapshot = GazeSnapshot(
+                point: output.smoothedPoint,
+                timestamp: output.timestamp,
+                modelMode: effectiveMode,
+                validationErrorMargin: errorMargin
             )
-            gazeOverlay.render(
-                state: .tracking(
-                    point: output.smoothedPoint,
-                    guideRadius: radius,
-                    mode: effectiveMode
+            if isOverlayEnabled {
+                ensureOverlayPresented()
+                let radius = GazeOverlayLayout.guideRadius(
+                    for: output.smoothedPoint,
+                    in: currentDisplays,
+                    validationErrorMargin: errorMargin
                 )
-            )
+                gazeOverlay.render(
+                    state: .tracking(
+                        point: output.smoothedPoint,
+                        guideRadius: radius,
+                        mode: effectiveMode
+                    )
+                )
+            }
         } else {
-            gazeOverlay.render(state: .noFace(mode: effectiveMode))
+            latestGazeSnapshot = nil
+            if isOverlayEnabled {
+                ensureOverlayPresented()
+                gazeOverlay.render(state: .noFace(mode: effectiveMode))
+            }
         }
     }
 
     private func beginCalibration(with camera: CameraDeviceInfo) {
+        candidateSelectionCoordinator?.cancelSession()
         gazeOverlay.dismiss()
         gazeEstimator.resetFilter()
+        latestGazeSnapshot = nil
         lastStatusMessage = "キャリブレーション中（\(camera.localizedName)）"
         calibrationCoordinator.start(cameraID: camera.id)
         notifySnapshot()
@@ -586,8 +781,10 @@ public final class GazePrototypeController {
             return
         }
 
+        candidateSelectionCoordinator?.cancelSession()
         gazeOverlay.dismiss()
         gazeEstimator.resetFilter()
+        latestGazeSnapshot = nil
         lastStatusMessage = "検証点ズレ測定中…"
         validationCoordinator.start(record: record)
         notifySnapshot()
@@ -729,9 +926,11 @@ public final class GazePrototypeController {
         headOnlyModel = nil
         headAndPupilModel = nil
         gazeEstimator.setModel(nil)
+        latestGazeSnapshot = nil
     }
 
     private func applyActiveModelToEstimator() {
+        latestGazeSnapshot = nil
         switch selectedModelMode {
         case .headAndPupil:
             if let headAndPupilModel {
@@ -749,6 +948,33 @@ public final class GazePrototypeController {
             } else {
                 gazeEstimator.setModel(nil)
             }
+        }
+    }
+
+    private func startCandidateInputIfPossible() -> Bool {
+        guard let coordinator = candidateSelectionCoordinator else {
+            candidateInputStatus = .disabled
+            return false
+        }
+        if coordinator.isRunning {
+            candidateInputStatus = .running
+            return true
+        }
+        do {
+            try coordinator.start()
+            candidateInputStatus = .running
+            return true
+        } catch let error as EventTapStartError {
+            switch error {
+            case .permissionDenied(let status):
+                candidateInputStatus = .permissionRequired(status)
+            case .failedToCreateTap:
+                candidateInputStatus = .failed
+            }
+            return false
+        } catch {
+            candidateInputStatus = .failed
+            return false
         }
     }
 

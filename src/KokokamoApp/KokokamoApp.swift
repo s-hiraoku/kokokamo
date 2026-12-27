@@ -22,7 +22,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var cameraStatusMenuItem: NSMenuItem?
     private var modelStatusMenuItem: NSMenuItem?
+    private var hotkeyStatusMenuItem: NSMenuItem?
     private var detailStatusMenuItem: NSMenuItem?
+    private var retryHotkeyMenuItem: NSMenuItem?
     private var pauseResumeMenuItem: NSMenuItem?
     private var calibrateMenuItem: NSMenuItem?
     private var validateMenuItem: NSMenuItem?
@@ -101,12 +103,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(modelStatus)
         modelStatusMenuItem = modelStatus
 
+        let hotkeyStatus = NSMenuItem(title: "ホットキー: 待機中", action: nil, keyEquivalent: "")
+        hotkeyStatus.isEnabled = false
+        menu.addItem(hotkeyStatus)
+        hotkeyStatusMenuItem = hotkeyStatus
+
         let detailStatus = NSMenuItem(title: "状態: 待機中", action: nil, keyEquivalent: "")
         detailStatus.isEnabled = false
         menu.addItem(detailStatus)
         detailStatusMenuItem = detailStatus
 
         menu.addItem(.separator())
+
+        let retryHotkey = NSMenuItem(
+            title: "ホットキー監視を再開",
+            action: #selector(retryHotkeyMonitoring),
+            keyEquivalent: ""
+        )
+        retryHotkey.target = self
+        menu.addItem(retryHotkey)
+        retryHotkeyMenuItem = retryHotkey
 
         let pauseResume = NSMenuItem(
             title: "カメラを一時停止",
@@ -212,7 +228,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         cameraStatusMenuItem?.title = snapshot.cameraStatusTitle
         modelStatusMenuItem?.title = snapshot.modelStatusTitle
+        hotkeyStatusMenuItem?.title = snapshot.candidateInputStatusTitle
         detailStatusMenuItem?.title = "状態: \(snapshot.statusMessage)"
+
+        retryHotkeyMenuItem?.isHidden = !snapshot.canRetryCandidateInput
+        retryHotkeyMenuItem?.isEnabled = snapshot.canRetryCandidateInput
 
         pauseResumeMenuItem?.title = snapshot.pauseResumeTitle
         pauseResumeMenuItem?.isEnabled = snapshot.activity == .idle
@@ -256,6 +276,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.title = "⚠ ここかも"
             button.toolTip = snapshot.cameraStatusTitle
         }
+    }
+
+    @objc private func retryHotkeyMonitoring() {
+        _ = prototypeController.retryCandidateInputStart()
     }
 
     @objc private func togglePause() {

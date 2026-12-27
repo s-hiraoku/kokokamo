@@ -128,6 +128,8 @@ public struct InputControlStateMachine: Sendable {
 
     public private(set) var isCandidateModeActive: Bool = false
     public private(set) var activeBindingsByKeyCode: [PhysicalKeyCode: CandidateLabelBinding] = [:]
+    /// 候補の非同期検索中か。この間もキャンセル操作を検知し、古い候補が後から表示されるのを防ぐ。
+    public private(set) var isSearchPending: Bool = false
 
     private var pressedModifierKeys: Set<ModifierKey> = []
     /// 押下中の通常キー。押下順によらず、通常キーと重なる単押し修飾キータップを不成立にする。
@@ -145,10 +147,14 @@ public struct InputControlStateMachine: Sendable {
 
     /// 候補表示モードを開始し、現在のページに割り当てられたラベルキーを登録する。
     public mutating func activateCandidateMode(bindings: [CandidateLabelBinding]) {
+        // 検索中に始まったホットキー再押しは、検索完了が押下と離上の間に入っても取消として成立させる。
+        if !isSearchPending {
+            pendingSingleModifierTap = nil
+            consumedModifierKeyCode = nil
+        }
+        isSearchPending = false
         isCandidateModeActive = true
         activeBindingsByKeyCode = Self.indexBindings(bindings)
-        pendingSingleModifierTap = nil
-        consumedModifierKeyCode = nil
     }
 
     /// 候補表示モード中のページ切替等で、現在のラベルキー割り当てを更新する。
@@ -157,12 +163,23 @@ public struct InputControlStateMachine: Sendable {
         activeBindingsByKeyCode = Self.indexBindings(bindings)
     }
 
-    /// 候補表示モードを明示的に閉じる。
+    /// 候補検索の開始を記録する。
+    public mutating func beginPendingSearch() {
+        isSearchPending = true
+    }
+
+    /// 候補検索の待機状態を、通知せずに解除する。
+    public mutating func endPendingSearch() {
+        isSearchPending = false
+    }
+
+    /// 候補表示モード（検索中を含む）を明示的に閉じる。
     @discardableResult
     public mutating func closeCandidateMode(
         reason: CandidateCloseReason = .explicit
     ) -> InputControlAction? {
-        guard isCandidateModeActive else { return nil }
+        guard isCandidateModeActive || isSearchPending else { return nil }
+        isSearchPending = false
         isCandidateModeActive = false
         activeBindingsByKeyCode = [:]
         pendingSingleModifierTap = nil
@@ -306,8 +323,9 @@ public struct InputControlStateMachine: Sendable {
         if isCandidateModeActive {
             isCandidateModeActive = false
             activeBindingsByKeyCode = [:]
+            // 押下を前面アプリへ通した場合は離上も通し、修飾キーの固着を防ぐ。
             return InputEventDecision(
-                disposition: .consume,
+                disposition: shouldConsumeRelease ? .consume : .passThrough,
                 actions: [.closeCandidates(.hotkey)]
             )
         } else {
@@ -360,6 +378,22 @@ public struct InputControlStateMachine: Sendable {
                     actions: [.toggleOpenRequested]
                 )
             }
+        }
+
+        // 検索中の Esc は消費して取り消し、その他のキーは通常タイピングとして通しつつ取り消す。
+        if isSearchPending {
+            isSearchPending = false
+            if keyCode == .escape && primaryModifiers.isEmpty {
+                consumedKeyDownCodes.insert(keyCode)
+                return InputEventDecision(
+                    disposition: .consume,
+                    actions: [.closeCandidates(.escapeKey)]
+                )
+            }
+            return InputEventDecision(
+                disposition: .passThrough,
+                actions: [.closeCandidates(.unassignedKey)]
+            )
         }
 
         // 非アクティブ時はホットキー以外の通常キーをすべて通す。
@@ -435,9 +469,10 @@ public struct InputControlStateMachine: Sendable {
         if pendingSingleModifierTap != nil {
             pendingSingleModifierTap?.invalidated = true
         }
-        guard isCandidateModeActive else {
+        guard isCandidateModeActive || isSearchPending else {
             return .passThrough
         }
+        isSearchPending = false
         isCandidateModeActive = false
         activeBindingsByKeyCode = [:]
         consumedModifierKeyCode = nil
@@ -450,9 +485,10 @@ public struct InputControlStateMachine: Sendable {
     private mutating func handleFrontmostApplicationChanged() -> InputEventDecision {
         pendingSingleModifierTap = nil
         consumedModifierKeyCode = nil
-        guard isCandidateModeActive else {
+        guard isCandidateModeActive || isSearchPending else {
             return .passThrough
         }
+        isSearchPending = false
         isCandidateModeActive = false
         activeBindingsByKeyCode = [:]
         return InputEventDecision(
@@ -481,7 +517,8 @@ public struct InputControlStateMachine: Sendable {
         consumedModifierKeyCode = nil
         pressedModifierKeys = []
         var actions: [InputControlAction] = []
-        if isCandidateModeActive {
+        if isCandidateModeActive || isSearchPending {
+            isSearchPending = false
             isCandidateModeActive = false
             activeBindingsByKeyCode = [:]
             actions.append(.closeCandidates(.eventTapDisabled))
