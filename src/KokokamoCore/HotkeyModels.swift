@@ -136,6 +136,46 @@ public struct PhysicalKeyCode: RawRepresentable, Hashable, Sendable, Codable {
         }
         return ModifierKey(keyCode: self) != nil
     }
+
+    /// 組み合わせホットキーの選択肢として提示する標準キー一覧。
+    public static let combinableKeyOptions: [PhysicalKeyCode] = [
+        .space, .returnKey,
+        .ansiA, .ansiB, .ansiC, .ansiD, .ansiE, .ansiF, .ansiG, .ansiH, .ansiI,
+        .ansiJ, .ansiK, .ansiL, .ansiM, .ansiN, .ansiO, .ansiP, .ansiQ, .ansiR,
+        .ansiS, .ansiT, .ansiU, .ansiV, .ansiW, .ansiX, .ansiY, .ansiZ,
+        .ansi0, .ansi1, .ansi2, .ansi3, .ansi4, .ansi5, .ansi6, .ansi7, .ansi8, .ansi9,
+        .f13, .f14, .f15, .f16, .f17, .f18, .f19,
+        .leftArrow, .rightArrow, .upArrow, .downArrow,
+    ]
+
+    /// UI 表示用のキー名。
+    public var displayName: String {
+        if let ch = labelCharacter {
+            return String(ch).uppercased()
+        }
+        if let fn = FunctionKey(keyCode: self) {
+            return fn.displayName
+        }
+        if let mod = ModifierKey(keyCode: self) {
+            return mod.displayName
+        }
+        switch self {
+        case .returnKey: return "Return"
+        case .tab: return "Tab"
+        case .space: return "Space"
+        case .delete: return "Delete"
+        case .escape: return "Esc"
+        case .forwardDelete: return "Forward Delete"
+        case .leftArrow: return "←"
+        case .rightArrow: return "→"
+        case .downArrow: return "↓"
+        case .upArrow: return "↑"
+        case .capsLock: return "Caps Lock"
+        case .function: return "Fn"
+        default:
+            return String(format: "Key(0x%02X)", rawValue)
+        }
+    }
 }
 
 /// 論理修飾キーフラグ（テスト容易性と `Sendable` / `Codable` 対応のための値型）。
@@ -160,6 +200,16 @@ public struct ModifierFlags: OptionSet, Hashable, Sendable, Codable {
 
     public var primaryModifiers: ModifierFlags {
         intersection(.primaryMask)
+    }
+
+    /// macOS 標準順（⌃⌥⇧⌘）の修飾キー記号文字列。
+    public var symbolString: String {
+        var result = ""
+        if contains(.control) { result += "⌃" }
+        if contains(.option) { result += "⌥" }
+        if contains(.shift) { result += "⇧" }
+        if contains(.command) { result += "⌘" }
+        return result
     }
 
     public init(cgEventFlags: CGEventFlags) {
@@ -241,6 +291,30 @@ public enum ModifierKey: String, CaseIterable, Hashable, Sendable, Codable {
         deviceFlagMask | oppositeSide.deviceFlagMask
     }
 
+    /// UI 表示用の名称。
+    public var displayName: String {
+        switch self {
+        case .leftOption: return "左 Option"
+        case .rightOption: return "右 Option"
+        case .leftCommand: return "左 Command"
+        case .rightCommand: return "右 Command"
+        case .leftControl: return "左 Control"
+        case .rightControl: return "右 Control"
+        case .leftShift: return "左 Shift"
+        case .rightShift: return "右 Shift"
+        }
+    }
+
+    /// 修飾キー記号。
+    public var symbol: String {
+        switch self {
+        case .leftOption, .rightOption: return "⌥"
+        case .leftCommand, .rightCommand: return "⌘"
+        case .leftControl, .rightControl: return "⌃"
+        case .leftShift, .rightShift: return "⇧"
+        }
+    }
+
     public init?(keyCode: PhysicalKeyCode) {
         switch keyCode {
         case .leftOption: self = .leftOption
@@ -295,6 +369,11 @@ public enum FunctionKey: String, CaseIterable, Hashable, Sendable, Codable {
         default: return nil
         }
     }
+
+    /// UI 表示用の名称。
+    public var displayName: String {
+        rawValue.uppercased()
+    }
 }
 
 /// 修飾キー＋通常キーの組み合わせホットキー。
@@ -307,9 +386,22 @@ public struct KeyCombination: Hashable, Sendable, Codable {
         self.modifiers = modifiers.primaryModifiers
     }
 
-    /// 1つ以上の主要修飾キーを含み、対象キー自身が修飾キーでない場合に有効とする。
+    /// 1つ以上の主要修飾キーを含み、対象キー自身が修飾キー・CapsLock・Fn でない場合に有効とする。
     public var isValid: Bool {
-        !modifiers.isEmpty && ModifierKey(keyCode: keyCode) == nil
+        !modifiers.primaryModifiers.isEmpty
+            && ModifierKey(keyCode: keyCode) == nil
+            && keyCode != .capsLock
+            && keyCode != .function
+    }
+
+    /// 主要修飾キーのみに正規化したコピーを返す。
+    public var normalized: KeyCombination {
+        KeyCombination(keyCode: keyCode, modifiers: modifiers.primaryModifiers)
+    }
+
+    /// UI 表示用のショートカット表記（例: `⌥Space`, `⌘⇧K`）。
+    public var displayName: String {
+        "\(modifiers.primaryModifiers.symbolString)\(keyCode.displayName)"
     }
 }
 
@@ -324,6 +416,28 @@ public enum Hotkey: Hashable, Sendable, Codable {
 
     /// デフォルトホットキー（右 Option 単押し）。
     public static let `default`: Hotkey = .singleModifier(.rightOption)
+
+    /// ホットキー設定として有効かどうか。
+    public var isValid: Bool {
+        switch self {
+        case .singleModifier, .functionKey:
+            return true
+        case .keyCombination(let combination):
+            return combination.isValid
+        }
+    }
+
+    /// UI・メニューバー表示用の名称。
+    public var displayName: String {
+        switch self {
+        case .singleModifier(let key):
+            return "\(key.displayName) 単押し"
+        case .keyCombination(let combination):
+            return combination.displayName
+        case .functionKey(let functionKey):
+            return functionKey.displayName
+        }
+    }
 }
 
 /// 候補1件と物理キーラベルの割り当て。

@@ -35,6 +35,10 @@ public struct PrototypeStatusSnapshot: Equatable, Sendable {
     public let permissionSnapshot: PermissionSnapshot
     public let isOnlineCalibrationEnabled: Bool
     public let hasOnlineCalibrationOffset: Bool
+    public let activeHotkey: Hotkey
+    public let availableCameras: [CameraDeviceInfo]
+    public let selectedCamera: CameraDeviceInfo?
+    public let settings: AppSettings
 
     public init(
         pipelineState: CapturePipelineState,
@@ -52,7 +56,11 @@ public struct PrototypeStatusSnapshot: Equatable, Sendable {
         permissionState: PermissionOverallState = .allGranted,
         permissionSnapshot: PermissionSnapshot = .allBaselineGranted,
         isOnlineCalibrationEnabled: Bool = false,
-        hasOnlineCalibrationOffset: Bool = false
+        hasOnlineCalibrationOffset: Bool = false,
+        activeHotkey: Hotkey = .default,
+        availableCameras: [CameraDeviceInfo] = [],
+        selectedCamera: CameraDeviceInfo? = nil,
+        settings: AppSettings = .default
     ) {
         self.pipelineState = pipelineState
         self.activity = activity
@@ -70,6 +78,10 @@ public struct PrototypeStatusSnapshot: Equatable, Sendable {
         self.permissionSnapshot = permissionSnapshot
         self.isOnlineCalibrationEnabled = isOnlineCalibrationEnabled
         self.hasOnlineCalibrationOffset = hasOnlineCalibrationOffset
+        self.activeHotkey = activeHotkey
+        self.availableCameras = availableCameras
+        self.selectedCamera = selectedCamera
+        self.settings = settings
     }
 
     /// メニューバー UI 表示用のプレゼンテーションモデル。
@@ -144,7 +156,7 @@ public struct PrototypeStatusSnapshot: Equatable, Sendable {
         case .stopped:
             return "ホットキー: 停止中"
         case .running:
-            return "ホットキー: 稼働中（右 Option 単押し）"
+            return "ホットキー: 稼働中（\(activeHotkey.displayName)）"
         case .permissionRequired(let status):
             if !status.isAccessibilityTrusted && !status.isListenEventAccessGranted {
                 return "ホットキー: アクセシビリティ・入力監視権限が必要です"
@@ -197,6 +209,7 @@ public final class GazePrototypeController {
     public private(set) var permissionMonitor: PermissionMonitor?
     public private(set) var isOnlineCalibrationEnabled: Bool = false
     public private(set) var hasOnlineCalibrationOffset: Bool = false
+    public private(set) var settings: AppSettings
 
     public var onSnapshotChange: ((PrototypeStatusSnapshot) -> Void)?
     public var onValidationReport: ((GazeValidationReport) -> Void)?
@@ -207,6 +220,7 @@ public final class GazePrototypeController {
 
     private let displayProvider: any DisplayProviding
     private let store: any CalibrationStoring
+    private let settingsStore: any AppSettingsStoring
     private let gazeOverlay: any GazeOverlayPresenting
 
     private var gazeEstimator: GazeEstimator
@@ -269,7 +283,11 @@ public final class GazePrototypeController {
             permissionState: permissionMonitor?.state ?? .allGranted,
             permissionSnapshot: permissionMonitor?.lastSnapshot ?? .allBaselineGranted,
             isOnlineCalibrationEnabled: isOnlineCalibrationEnabled,
-            hasOnlineCalibrationOffset: hasOnlineCalibrationOffset
+            hasOnlineCalibrationOffset: hasOnlineCalibrationOffset,
+            activeHotkey: settings.hotkey,
+            availableCameras: pipeline.availableCameras,
+            selectedCamera: pipeline.selectedCamera,
+            settings: settings
         )
     }
 
@@ -284,11 +302,13 @@ public final class GazePrototypeController {
         initialModelMode: GazeModelMode = .headAndPupil,
         isOverlayEnabled: Bool = true,
         autoValidateAfterCalibration: Bool = true,
-        permissionMonitor: PermissionMonitor? = nil
+        permissionMonitor: PermissionMonitor? = nil,
+        settingsStore: any AppSettingsStoring = InMemoryAppSettingsStore()
     ) {
         self.pipeline = pipeline
         self.displayProvider = displayProvider
         self.store = store
+        self.settingsStore = settingsStore
         self.calibrationCoordinator = calibrationCoordinator
         self.validationCoordinator = validationCoordinator
         self.gazeOverlay = gazeOverlay
@@ -297,7 +317,13 @@ public final class GazePrototypeController {
         self.isOverlayEnabled = isOverlayEnabled
         self.autoValidateAfterCalibration = autoValidateAfterCalibration
 
+        let loadedSettings = (try? settingsStore.load()) ?? .default
+        self.settings = loadedSettings
+
         bindCallbacks()
+        if pipeline.preferredCameraID != loadedSettings.preferredCameraID {
+            pipeline.selectCamera(loadedSettings.preferredCameraID)
+        }
         if let permissionMonitor {
             attachPermissionMonitor(permissionMonitor)
         }
@@ -305,6 +331,7 @@ public final class GazePrototypeController {
 
     public static func makeSystemDefault(
         store: any CalibrationStoring = JSONCalibrationStore.makeDefault(),
+        settingsStore: any AppSettingsStoring = UserDefaultsAppSettingsStore(),
         autoValidateAfterCalibration: Bool = true,
         enableCandidateSelection: Bool = true,
         candidateConfiguration: CandidateSessionConfiguration = CandidateSessionConfiguration(
@@ -312,8 +339,11 @@ public final class GazePrototypeController {
         ),
         permissionMonitor: PermissionMonitor? = nil
     ) -> GazePrototypeController {
+        let initialSettings = (try? settingsStore.load()) ?? .default
         let displayProvider = SystemDisplayProvider()
-        let pipeline = FaceCapturePipeline.makeSystemDefault()
+        let pipeline = FaceCapturePipeline.makeSystemDefault(
+            preferredCameraID: initialSettings.preferredCameraID
+        )
         let calibrationCoordinator = CalibrationSessionCoordinator(
             displayProvider: displayProvider,
             store: store,
@@ -334,12 +364,20 @@ public final class GazePrototypeController {
             validationCoordinator: validationCoordinator,
             gazeOverlay: gazeOverlay,
             autoValidateAfterCalibration: autoValidateAfterCalibration,
-            permissionMonitor: resolvedPermissionMonitor
+            permissionMonitor: resolvedPermissionMonitor,
+            settingsStore: settingsStore
         )
 
         if enableCandidateSelection {
+            var resolvedCandidateConfig = candidateConfiguration
+            resolvedCandidateConfig.maxCandidatesPerPage = initialSettings.maxCandidatesPerPage
+            resolvedCandidateConfig.labelCharacters = initialSettings.labelCharacters
+            resolvedCandidateConfig.searchRadiusScale = initialSettings.searchRadiusScale
+
             let candidateCoordinator = CandidateSelectionCoordinator(
-                inputEngine: InputControlEngine.makeSystemDefault(),
+                inputEngine: InputControlEngine.makeSystemDefault(
+                    configuration: InputControlConfiguration(hotkey: initialSettings.hotkey)
+                ),
                 searchEngine: UIElementSearchEngine.makeSystemDefault(),
                 displayProvider: displayProvider,
                 overlayPresenter: CandidateOverlayWindowController(),
@@ -350,7 +388,7 @@ public final class GazePrototypeController {
                 excludedWindowIDsProvider: { [weak controller] in
                     controller?.gazeOverlayWindowIDs ?? []
                 },
-                configuration: candidateConfiguration
+                configuration: resolvedCandidateConfig
             )
             controller.attachCandidateSelectionCoordinator(candidateCoordinator)
         }
@@ -374,6 +412,7 @@ public final class GazePrototypeController {
     /// 候補選択・クリック実行コーディネータを接続する。
     public func attachCandidateSelectionCoordinator(_ coordinator: CandidateSelectionCoordinator) {
         candidateSelectionCoordinator = coordinator
+        applyCandidateSettings(settings)
         if let monitor = permissionMonitor, !monitor.state.isAllGranted {
             syncCandidateInputStatusForPermissionState(monitor.state, snapshot: monitor.lastSnapshot)
         } else {
@@ -470,6 +509,96 @@ public final class GazePrototypeController {
         hasOnlineCalibrationOffset = false
         lastStatusMessage = "オンライン補正をリセットしました"
         notifySnapshot()
+    }
+
+    // MARK: - Settings & Calibration Management
+
+    /// バリデーションを通過した設定を永続化し、ホットキー・カメラ・候補表示パラメータへ即座に反映する。
+    ///
+    /// バリデーションまたは保存に失敗した場合は例外を投げ、稼働中の設定・ストアを変更しない。
+    public func updateSettings(_ newSettings: AppSettings) throws {
+        let normalized: AppSettings
+        switch AppSettingsValidator.validate(newSettings) {
+        case .success(let valid):
+            normalized = valid
+        case .failure(let failure):
+            throw AppSettingsStoreError.validationFailed(failure.errors)
+        }
+
+        try settingsStore.save(normalized)
+        settings = normalized
+
+        applyCandidateSettings(normalized)
+
+        if pipeline.preferredCameraID != normalized.preferredCameraID {
+            pipeline.selectCamera(normalized.preferredCameraID)
+        }
+
+        refreshOverlayForCurrentTrackingState()
+        notifySnapshot()
+    }
+
+    /// 設定を既定値へ戻して永続化・反映する。
+    public func resetSettingsToDefault() throws {
+        try updateSettings(.default)
+    }
+
+    /// 設定画面でホットキー記録中のみ、グローバルホットキーの発火・消費を一時抑止する。
+    public func setHotkeyRecordingActive(_ isRecording: Bool) {
+        candidateSelectionCoordinator?.inputEngine.isSuspended = isRecording
+    }
+
+    /// 接続中のカメラ一覧を最新化し、設定画面等へ反映する。
+    public func refreshAvailableCameras() {
+        pipeline.refreshAvailableCameras()
+        notifySnapshot()
+    }
+
+    /// 保存済みキャリブレーション一覧を作成する（作成日時の新しい順）。
+    public func savedCalibrationRecords() throws -> [CalibrationRecord] {
+        try store.allRecords().sorted { $0.metadata.createdAt > $1.metadata.createdAt }
+    }
+
+    /// 指定キーの保存済みキャリブレーションを個別削除する。現在使用中のモデルなら未キャリブレーション状態へ戻す。
+    @discardableResult
+    public func deleteSavedCalibration(for key: CalibrationKey) throws -> Bool {
+        let deleted = try store.delete(for: key)
+        guard deleted else { return false }
+
+        if activeRecord?.key == key {
+            if validationCoordinator.isRunning {
+                validationCoordinator.cancel()
+            }
+            candidateSelectionCoordinator?.cancelSession()
+            clearLoadedModels()
+            lastStatusMessage = "保存済みキャリブレーションを削除しました（未キャリブレーション）"
+            syncOverlayPresentation()
+        }
+        notifySnapshot()
+        return true
+    }
+
+    /// 保存済みキャリブレーションをすべて削除し、未キャリブレーション状態へ戻す。
+    public func deleteAllSavedCalibrations() throws {
+        try store.deleteAll()
+        if activeRecord != nil {
+            if validationCoordinator.isRunning {
+                validationCoordinator.cancel()
+            }
+            candidateSelectionCoordinator?.cancelSession()
+            clearLoadedModels()
+            lastStatusMessage = "保存済みキャリブレーションをすべて削除しました（未キャリブレーション）"
+            syncOverlayPresentation()
+        }
+        notifySnapshot()
+    }
+
+    private func applyCandidateSettings(_ newSettings: AppSettings) {
+        guard let coordinator = candidateSelectionCoordinator else { return }
+        coordinator.inputEngine.hotkey = newSettings.hotkey
+        coordinator.configuration.maxCandidatesPerPage = newSettings.maxCandidatesPerPage
+        coordinator.configuration.labelCharacters = newSettings.labelCharacters
+        coordinator.configuration.searchRadiusScale = newSettings.searchRadiusScale
     }
 
     // MARK: - Lifecycle & Menu Actions
@@ -875,6 +1004,9 @@ public final class GazePrototypeController {
         pipeline.onPipelineStateChange = { [weak self] pipelineState in
             self?.handlePipelineStateChange(pipelineState)
         }
+        pipeline.onCameraDevicesChange = { [weak self] _ in
+            self?.notifySnapshot()
+        }
         calibrationCoordinator.onCompletion = { [weak self] outcome in
             self?.handleCalibrationCompletion(outcome)
         }
@@ -1021,6 +1153,7 @@ public final class GazePrototypeController {
                 let radius = GazeOverlayLayout.guideRadius(
                     for: output.smoothedPoint,
                     in: currentDisplays,
+                    shortSideRatio: settings.effectiveSearchRadiusShortSideRatio,
                     validationErrorMargin: errorMargin
                 )
                 gazeOverlay.render(
@@ -1359,6 +1492,7 @@ public final class GazePrototypeController {
             let radius = GazeOverlayLayout.guideRadius(
                 for: point,
                 in: currentDisplays,
+                shortSideRatio: settings.effectiveSearchRadiusShortSideRatio,
                 validationErrorMargin: activeRecord?.metadata.recommendedSearchErrorMargin(for: activeModel.mode)
             )
             gazeOverlay.render(

@@ -211,6 +211,7 @@ public final class CandidateSelectionCoordinator {
             gazePoint: snapshot.point,
             displays: displays,
             overrideInitialRadius: configuration.overrideSearchRadius,
+            searchRadiusScale: configuration.searchRadiusScale,
             validationErrorMargin: snapshot.validationErrorMargin,
             excludedWindowIDs: excludedWindowIDs,
             excludedOwnerPIDs: configuration.excludedOwnerPIDs

@@ -118,6 +118,53 @@ final class SystemEventTapAndEngineTests: XCTestCase {
         return event
     }
 
+    // MARK: - Suspension
+
+    func testHeldNormalKeysSurviveSuspensionAndBlockSingleModifierTap() throws {
+        let driver = MockEventTapDriver()
+        let engine = InputControlEngine(
+            eventTap: CGEventTapManager(driver: driver),
+            frontmostAppObserver: WorkspaceFrontmostApplicationObserver(workspaceCenter: NotificationCenter())
+        )
+        let recorder = ActionRecorder()
+        engine.onAction = { recorder.append($0) }
+        try engine.start()
+
+        func emitKey(_ keyCode: PhysicalKeyCode, down: Bool, at time: TimeInterval) throws {
+            let event = try makeKeyCGEvent(keyCode: keyCode, keyDown: down, timestampSeconds: time)
+            driver.emit(type: down ? .keyDown : .keyUp, event: event)
+        }
+        func tapRightOption(at time: TimeInterval) throws {
+            for (down, timestamp) in [(true, time), (false, time + 0.1)] {
+                let event = try makeKeyCGEvent(
+                    keyCode: ModifierKey.rightOption.keyCode,
+                    keyDown: down,
+                    flags: down ? .maskAlternate : [],
+                    timestampSeconds: timestamp
+                )
+                driver.emit(type: .flagsChanged, event: event)
+            }
+        }
+
+        // 停止前から押しているキーと、停止中に押し始めたキーの両方を復帰後も保持する。
+        try emitKey(.ansiF, down: true, at: 1.0)
+        engine.isSuspended = true
+        try emitKey(.ansiJ, down: true, at: 2.0)
+        engine.isSuspended = false
+
+        try tapRightOption(at: 3.0)
+        try emitKey(.ansiF, down: false, at: 4.0)
+        try tapRightOption(at: 5.0)
+        XCTAssertEqual(recorder.snapshot, [])
+
+        // 停止中の離上も反映され、すべて離せばホットキーは復帰する。
+        engine.isSuspended = true
+        try emitKey(.ansiJ, down: false, at: 6.0)
+        engine.isSuspended = false
+        try tapRightOption(at: 7.0)
+        XCTAssertEqual(recorder.snapshot, [.toggleOpenRequested])
+    }
+
     // MARK: - CGEvent Physical Keycode & Japanese IME Consumption
 
     func testJapaneseUnicodePayloadStillMatchesPhysicalKeyCodeAndReturnsNilToPreventLeakage() throws {

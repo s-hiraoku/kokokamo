@@ -265,8 +265,10 @@ public struct UIElementSearchConfiguration: Equatable, Sendable {
 public struct UIElementSearchRequest: Equatable, Sendable {
     public var gazePoint: QuartzPoint
     public var displays: [DisplayInfo]
-    /// 明示指定の初期検索半径（設定値）。未指定時は画面短辺の 1/3 を使用。
+    /// 明示指定の初期検索半径（設定値）。未指定時は画面短辺の 1/3 × `searchRadiusScale` を使用。
     public var overrideInitialRadius: Double?
+    /// 画面短辺 1/3 相当の基準半径に対する倍率（デフォルト: 1.0）。
+    public var searchRadiusScale: Double
     /// キャリブレーション検証誤差に基づく安全側の半径下限。
     public var validationErrorMargin: Double?
     /// 除外するウィンドウ ID（自身のオーバーレイウィンドウ等）。
@@ -278,6 +280,7 @@ public struct UIElementSearchRequest: Equatable, Sendable {
         gazePoint: QuartzPoint,
         displays: [DisplayInfo],
         overrideInitialRadius: Double? = nil,
+        searchRadiusScale: Double = AppSettings.defaultSearchRadiusScale,
         validationErrorMargin: Double? = nil,
         excludedWindowIDs: Set<UInt32> = [],
         excludedOwnerPIDs: Set<Int32> = []
@@ -285,6 +288,7 @@ public struct UIElementSearchRequest: Equatable, Sendable {
         self.gazePoint = gazePoint
         self.displays = displays
         self.overrideInitialRadius = overrideInitialRadius
+        self.searchRadiusScale = searchRadiusScale
         self.validationErrorMargin = validationErrorMargin
         self.excludedWindowIDs = excludedWindowIDs
         self.excludedOwnerPIDs = excludedOwnerPIDs
