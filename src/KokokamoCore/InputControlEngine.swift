@@ -10,6 +10,7 @@ public final class InputControlEngine: @unchecked Sendable {
     private let lock = NSLock()
     private var stateMachine: InputControlStateMachine
     private var actionHandler: (@Sendable (InputControlAction) -> Void)?
+    private var suspended: Bool = false
 
     public var onAction: (@Sendable (InputControlAction) -> Void)? {
         get {
@@ -64,6 +65,21 @@ public final class InputControlEngine: @unchecked Sendable {
 
     public var isRunning: Bool {
         eventTap.isRunning
+    }
+
+    /// 設定画面でホットキーを記録中など、グローバルホットキーの発火・消費を一時抑止するフラグ。
+    public var isSuspended: Bool {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return suspended
+        }
+        set {
+            lock.lock()
+            suspended = newValue
+            stateMachine.resetPendingModifierState()
+            lock.unlock()
+        }
     }
 
     public init(
@@ -172,7 +188,16 @@ public final class InputControlEngine: @unchecked Sendable {
         let decision: InputEventDecision
         let handler: (@Sendable (InputControlAction) -> Void)?
         lock.lock()
-        decision = stateMachine.handle(event)
+        if suspended {
+            switch event {
+            case .tapDisabledByTimeout, .tapDisabledByUserInput:
+                decision = stateMachine.handle(event)
+            default:
+                decision = .passThrough
+            }
+        } else {
+            decision = stateMachine.handle(event)
+        }
         handler = actionHandler
         lock.unlock()
 

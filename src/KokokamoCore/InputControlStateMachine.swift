@@ -192,6 +192,14 @@ public struct InputControlStateMachine: Sendable {
         heldKeyCodes = []
     }
 
+    /// 設定画面でのホットキー記録中など、一時的なイベント処理停止時に進行中の修飾タップ状態をクリアする。
+    mutating func resetPendingModifierState() {
+        pendingSingleModifierTap = nil
+        consumedModifierKeyCode = nil
+        heldKeyCodes = []
+        pressedModifierKeys = []
+    }
+
     /// 単一イベントを処理し、イベント消費有無と上位アクションを返す。
     public mutating func handle(_ event: InputEvent) -> InputEventDecision {
         switch event {

@@ -61,8 +61,10 @@ public struct CandidateSessionConfiguration: Equatable, Sendable {
     public var maxCandidatesPerPage: Int
     /// 近い候補から順に割り当てるラベル文字列（デフォルトはホームポジション優先 12 文字）。
     public var labelCharacters: [String]
-    /// 明示指定の検索半径（`nil` の場合は画面短辺の 1/3 と検証誤差から自動決定）。
+    /// 明示指定の検索半径（`nil` の場合は画面短辺の 1/3 × `searchRadiusScale` と検証誤差から自動決定）。
     public var overrideSearchRadius: Double?
+    /// 検索範囲の広さ倍率（デフォルト 1.0 = 画面短辺の 1/3 相当）。
+    public var searchRadiusScale: Double
     /// クリック実行後のマウスカーソル移動ポリシー。
     public var postClickCursorPolicy: PostClickCursorPolicy
     /// 軽量フィードバック表示を自動で閉じるまでの時間（秒）。0 以下で自動クローズ無効。
@@ -74,6 +76,7 @@ public struct CandidateSessionConfiguration: Equatable, Sendable {
         maxCandidatesPerPage: Int = defaultMaxCandidatesPerPage,
         labelCharacters: [String] = CandidateLabelCatalog.defaultLabels,
         overrideSearchRadius: Double? = nil,
+        searchRadiusScale: Double = AppSettings.defaultSearchRadiusScale,
         postClickCursorPolicy: PostClickCursorPolicy = .stayAtTarget,
         feedbackDisplayDuration: TimeInterval = defaultFeedbackDisplayDuration,
         excludedOwnerPIDs: Set<Int32> = []
@@ -81,6 +84,9 @@ public struct CandidateSessionConfiguration: Equatable, Sendable {
         self.maxCandidatesPerPage = max(1, maxCandidatesPerPage)
         self.labelCharacters = labelCharacters
         self.overrideSearchRadius = overrideSearchRadius
+        self.searchRadiusScale = (searchRadiusScale.isFinite && searchRadiusScale > 0)
+            ? searchRadiusScale
+            : AppSettings.defaultSearchRadiusScale
         self.postClickCursorPolicy = postClickCursorPolicy
         self.feedbackDisplayDuration = feedbackDisplayDuration.isFinite ? max(0, feedbackDisplayDuration) : 0
         self.excludedOwnerPIDs = excludedOwnerPIDs

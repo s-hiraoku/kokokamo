@@ -356,14 +356,18 @@ public enum SearchRadiusSchedule {
     ) -> Plan {
         let targetDisplay = primaryDisplay(for: request.gazePoint, in: request.displays)
 
+        let scale = (request.searchRadiusScale.isFinite && request.searchRadiusScale > 0)
+            ? request.searchRadiusScale
+            : AppSettings.defaultSearchRadiusScale
+
         let baseRadius: Double
         if let override = request.overrideInitialRadius, override > 0, override.isFinite {
             baseRadius = override
         } else if let targetDisplay, !targetDisplay.frame.isEmpty {
             let shortSide = min(targetDisplay.frame.width, targetDisplay.frame.height)
-            baseRadius = shortSide * configuration.initialRadiusShortSideRatio
+            baseRadius = shortSide * configuration.initialRadiusShortSideRatio * scale
         } else {
-            baseRadius = configuration.fallbackInitialRadius
+            baseRadius = configuration.fallbackInitialRadius * scale
         }
 
         let initialRadius: Double

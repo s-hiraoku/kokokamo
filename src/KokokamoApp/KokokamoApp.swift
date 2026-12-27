@@ -51,13 +51,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var headAndPupilModeMenuItem: NSMenuItem?
 
     private let calibrationStore = JSONCalibrationStore.makeDefault()
+    private let settingsStore = UserDefaultsAppSettingsStore()
     private let onboardingPreferences = UserDefaultsOnboardingPreferencesStore()
     private lazy var prototypeController = GazePrototypeController.makeSystemDefault(
         store: calibrationStore,
+        settingsStore: settingsStore,
         autoValidateAfterCalibration: true
     )
+    private lazy var settingsViewModel = SettingsViewModel(
+        controller: prototypeController,
+        loginItemManager: SystemLoginItemManager()
+    )
     private let onboardingWindowController = PermissionOnboardingWindowController()
-    private let settingsWindowController = SettingsWindowController()
+    private lazy var settingsWindowController = SettingsWindowController(
+        viewModel: settingsViewModel
+    )
     private let reportWindowController = ValidationReportWindowController()
     private lazy var shellCoordinator = AppPermissionShellCoordinator(
         controller: prototypeController,
@@ -149,6 +157,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.shellCoordinator.handleApplicationDidBecomeActive()
+                self?.settingsWindowController.handleApplicationDidBecomeActive()
             }
         }
     }

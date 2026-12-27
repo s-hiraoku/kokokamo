@@ -145,6 +145,23 @@ public final class FaceCapturePipeline {
         notifyCameraDevicesChange(previous: previousDevices)
     }
 
+    /// パイプライン停止中（権限未許可時等）を含め、接続カメラ一覧と選択予定カメラを最新化する。
+    public func refreshAvailableCameras() {
+        let previousDevices = availableCameras
+        let previousSelected = selectedCamera
+        let currentDevices = cameraDiscovery.availableCameras()
+        let selection = CameraSelector.select(from: currentDevices, preferredID: preferredCameraID)
+        availableCameras = currentDevices
+        selectedCamera = selection.selected
+
+        mutateLifecycle {
+            _ = lifecycle.updateCamera(selection.selected)
+        }
+        if previousDevices != availableCameras || previousSelected != selectedCamera {
+            notifyCameraDevicesChange(previous: previousDevices)
+        }
+    }
+
     /// カメラ権限の最新状態を再評価する（システム設定変更後など）。
     public func refreshAuthorizationStatus() {
         mutateLifecycle {
